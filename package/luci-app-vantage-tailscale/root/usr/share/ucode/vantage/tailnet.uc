@@ -376,7 +376,13 @@ function detail(r) {
 		host: name(mine) ?? '',
 		ipv4: addrs(mine.TailscaleIPs)[0] ?? '',
 		ipv6: addrs(mine.TailscaleIPs)[1] ?? '',
-		online, total: all + 1,
+		// 这一行显示的「在线 / 总数」是整张设备表的口径，
+		// 表里第一行就是本机，所以两边都要把本机算进去：
+		// 分子的 online 只累加了对端，本机自己是恒在线的，得补 1；
+		// 分母的 all + 1 已经补了。少补这一下就会显示成 3 / 4，
+		// 而下面表里明明四台全是「在线」。
+		online: online + 1,
+		total: all + 1,
 		warnings, relay,
 		exit: via ?? '',
 		served: join(', ', served),
