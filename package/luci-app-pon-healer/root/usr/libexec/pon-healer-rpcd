@@ -250,6 +250,25 @@ notify_set() {
 	printf '{"ok":1}'
 }
 
+# 发一条测试通知（界面「发一条测试通知」按钮）
+#
+# 为什么不在这里重写一遍发送逻辑：通道细节（拼分隔符、URL 编码、UA、重试、
+# 业务字段判断）全在守护脚本的 notify_send 里，界面上再抄一份必然走样，
+# 结果是「测试通了、真断网却发不出去」。所以统一调守护脚本的命令行入口，
+# 走的是和真实通知完全相同的一条代码路径。
+notify_test() {
+	local out
+
+	out="$(timeout 120 /usr/bin/pon-healer notify-test "这是一条测试通知，收到说明通知通道正常。" 2>/dev/null)"
+
+	# 守护脚本已经把结果拼成 JSON 了，原样透出即可
+	case "$out" in
+		'{"ok":'*) printf '%s' "$out" ;;
+		'') printf '{"ok":0,"error":"没有拿到发送结果，守护脚本可能未安装或执行超时"}' ;;
+		*)  printf '{"ok":0,"error":"%s"}' "$(json_escape "$out")" ;;
+	esac
+}
+
 	# 守护参数（供界面显示工作原理里的实时数值，避免写死与实际配置脱节）
 	params() {
 		local iv th ar re ponb rebb rounds gap ms lmk lkl
@@ -429,6 +448,7 @@ case "$1" in
 	params) params ;;
 	notify_get) notify_get ;;
 	notify_set) shift; notify_set "$@" ;;
+	notify_test) notify_test ;;
 	bundles) bundles ;;
 	bundle_snapshot) bundle_snapshot_now ;;
 	bundle_prepare) shift; bundle_prepare "$@" ;;

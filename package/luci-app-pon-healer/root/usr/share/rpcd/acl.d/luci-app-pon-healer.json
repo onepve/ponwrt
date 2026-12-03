@@ -17,6 +17,7 @@
 			"uci": [ "pon-healer" ],
 			"file": {
 				"/usr/libexec/pon-healer-rpcd notify_set *": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd notify_test": [ "exec" ],
 				"/usr/libexec/pon-healer-rpcd logs_clear *": [ "exec" ],
 				"/usr/libexec/pon-healer-rpcd bundle_snapshot": [ "exec" ],
 				"/usr/libexec/pon-healer-rpcd bundle_prepare *": [ "exec" ],

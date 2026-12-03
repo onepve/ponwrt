@@ -265,6 +265,66 @@ return view.extend({
 			})
 		}, '保存设置');
 
+		// 发一条测试通知：真正走一遍通道，发到您手上的接收端。
+		// 为什么要有这个按钮：通道是否可用跟「填没填、开没开」不是一回事——
+		// 地址填错一位、token 过期、网关换了鉴权方式，界面看着都一切正常，
+		// 直到真断网才发现通知根本发不出去。只有真发一条才知道通不通。
+		var testBtn = E('button', {
+			'class': 'cbi-button',
+			'style': 'font-size:12.5px;padding:6px 18px',
+			'click': ui.createHandlerFn(this, function() {
+				var cur = inUrl.value.trim();
+
+				if (!cur) {
+					self.notify('先把推送地址填上，再点测试', 'error');
+					return;
+				}
+
+				var send = function() {
+					testBtn.disabled = true;
+					var oldText = testBtn.textContent;
+					testBtn.textContent = '发送中…';
+
+					return fs.exec_direct('/usr/libexec/pon-healer-rpcd', ['notify_test'], 'json')
+						.then(function(res) {
+							if (res && res.ok === 1)
+								self.notify('测试通知已发出，请看接收端是否收到', 'success');
+							else
+								throw new Error((res && res.error) || '发送失败');
+						})
+						.catch(function(e) {
+							self.notify('测试失败：' + ((e && e.message) || e), 'error');
+						})
+						.then(function() {
+							testBtn.disabled = false;
+							testBtn.textContent = oldText;
+						});
+				};
+
+				// 地址框改过还没保存时，先按屏幕上的内容存一遍再测。
+				// 否则测的是旧地址，测通了反而误导人——以为新填的能用。
+				if (cur !== (inUrl.dataset.loaded || '')) {
+					var args = [
+						'notify_set',
+						cbOn.checked ? '1' : '0',
+						cur,
+						inTitle.value.trim(),
+						inTmo.value.trim(),
+						'1',
+						'0'
+					];
+					return fs.exec('/usr/libexec/pon-healer-rpcd', args).then(function() {
+						inUrl.dataset.loaded = cur;
+						return self.fetchNotify();
+					}).then(fill).then(send).catch(function(e) {
+						self.notify('保存失败，未发送测试：' + e, 'error');
+					});
+				}
+
+				return send();
+			})
+		}, '发一条测试通知');
+
 		return E('div', { 'style': 'margin-top:22px' }, [
 			E('div', { 'style': 'display:flex;align-items:baseline;gap:10px;margin-bottom:6px' }, [
 				E('strong', { 'style': 'font-size:14px' }, '网络恢复通知'),
@@ -290,7 +350,14 @@ return view.extend({
 							'恢复后推送一条，含恢复方式、故障持续多久、故障判据')
 					])
 				]),
-				saveBtn
+				E('div', {
+					'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap'
+				}, [
+					saveBtn,
+					testBtn,
+					E('div', { 'style': 'font-size:11.5px;opacity:.55' },
+						'测试会立刻发一条到您的接收端，收到就说明通')
+				])
 			])
 		]);
 	},
