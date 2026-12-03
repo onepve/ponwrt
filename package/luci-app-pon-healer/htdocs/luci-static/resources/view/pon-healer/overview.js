@@ -582,7 +582,7 @@ return view.extend({
 				// 不是解析域名。这三个地址恰好都是公共 DNS 服务器，
 				// 因为它们常年不宕机、好记，所以被拿来当锚点。
 				// 标签必须说清这一点，否则容易被误读成"配置 DNS"。
-				['探测哪些地址', pingTargetsText(p.ping_targets)],
+				['探测哪些地址', self.pingTargetsText(p.ping_targets)],
 				['误码多少算异常', (p.mac_err_storm || '30') + ' 次/轮'],
 				['运行日志怎么清', '超过 ' + (p.log_max_kb || '512') + ' KB 自动清掉旧内容，保留最后 ' +
 					(p.log_keep_lines || '2000') + ' 行']
