@@ -469,8 +469,9 @@ return view.extend({
 					'border:1px solid rgba(128,128,128,.18)'
 			}, [
 				step(1, '每 60 秒查一次网络通不通',
-					'依次 ping 三个公共地址：223.5.5.5、119.29.29.29、180.76.76.76。' +
-					'只要有一个通，就算外网正常。用三个是防止某一家抽风被误判成断网。'),
+					'往三个公共 DNS 服务器各发一个 ping 包（阿里 223.5.5.5、腾讯 119.29.29.29、' +
+					'百度 180.76.76.76），不解析域名，直接看能不能收到回应。' +
+					'只要有一个通就算外网正常，用三个是防止某一家抽风被误判成断网。'),
 				step(2, '网络正常：什么都不写',
 					'只把「最近正常时间」记在内存里，不往日志写一个字。' +
 					'所以日志平时是空的——这是故意的，网络好着不需要留记录。'),
@@ -521,6 +522,41 @@ return view.extend({
 		]);
 	},
 
+	// 探测地址的说明文字：把裸 IP 翻成"这是谁、在哪"
+	//
+	// 守护本身只认 IP（ping 不发 DNS 查询，所以必须写 IP）。
+	// 但界面上光给三个数字，没人知道是哪家、国内还是国外，
+	// 看着还以为是 DNS 设置项。这里补上归属，按原顺序排列。
+	pingTargetsText: function(raw) {
+		var KNOWN = {
+			'223.5.5.5':     { name: '阿里', cn: true },
+			'223.6.6.6':     { name: '阿里', cn: true },
+			'119.29.29.29':  { name: '腾讯', cn: true },
+			'180.76.76.76':  { name: '百度', cn: true },
+			'114.114.114.114': { name: '114', cn: true },
+			'1.1.1.1':       { name: 'Cloudflare', cn: false },
+			'1.0.0.1':       { name: 'Cloudflare', cn: false },
+			'8.8.8.8':       { name: 'Google', cn: false },
+			'8.8.4.4':       { name: 'Google', cn: false },
+			'9.9.9.9':       { name: 'Quad9', cn: false },
+			'208.67.222.222': { name: 'OpenDNS', cn: false },
+			'208.67.220.220': { name: 'OpenDNS', cn: false }
+		};
+
+		var list = String(raw == null || raw === ''
+			? '223.5.5.5 119.29.29.29 180.76.76.76' : raw).trim().split(/\s+/);
+		var parts = [];
+
+		for (var i = 0; i < list.length; i++) {
+			var ip = list[i];
+			if (!ip) continue;
+			var k = KNOWN[ip];
+			parts.push(k ? (k.name + ' ' + ip + (k.cn ? '（国内）' : '（国外）')) : ip);
+		}
+
+		return parts.join('、');
+	},
+
 	// 填充参数表（必须在 DOM 挂载后调用）
 	fillParams: function() {
 		var self = this;
@@ -542,18 +578,27 @@ return view.extend({
 				['重启后等多久', '最多 ' + (p.pon_wait_rounds || '4') + ' 轮 × ' +
 					(p.pon_wait_gap || '20') + ' 秒（约 ' +
 					Math.round((parseInt(p.pon_wait_rounds) || 4) * (parseInt(p.pon_wait_gap) || 20) / 60) + ' 分钟）'],
-				['探测哪些地址', p.ping_targets || '223.5.5.5 119.29.29.29 180.76.76.76'],
+				// 这里探测的是"能不能上网"，用的是往公共地址发 ping 包，
+				// 不是解析域名。这三个地址恰好都是公共 DNS 服务器，
+				// 因为它们常年不宕机、好记，所以被拿来当锚点。
+				// 标签必须说清这一点，否则容易被误读成"配置 DNS"。
+				['探测哪些地址', pingTargetsText(p.ping_targets)],
 				['误码多少算异常', (p.mac_err_storm || '30') + ' 次/轮'],
 				['运行日志怎么清', '超过 ' + (p.log_max_kb || '512') + ' KB 自动清掉旧内容，保留最后 ' +
 					(p.log_keep_lines || '2000') + ' 行']
 			];
 			var kvRow = function(k, v) {
 				return E('div', {
-					'style': 'display:flex;gap:10px;padding:7px 0;font-size:12.5px;' +
+					'style': 'display:flex;gap:12px;padding:7px 0;font-size:12.5px;' +
 						'border-bottom:1px solid rgba(128,128,128,.1)'
 				}, [
-					E('div', { 'style': 'flex:0 0 132px;opacity:.62' }, k),
-					E('div', { 'style': 'flex:1;font-weight:500' }, v)
+					// 标签列不换行：最长的「第一步：重启 PON 线路」实测 134px，
+					// 原来写死 132px 就差两个像素，桌面端会把「路」挤到下一行。
+					// 用 148px 固定宽度并禁止折行，值列再长也只在自己那侧换。
+					E('div', {
+						'style': 'flex:0 0 148px;opacity:.62;white-space:nowrap'
+					}, k),
+					E('div', { 'style': 'flex:1;min-width:0;font-weight:500' }, v)
 				]);
 			};
 			self.clearNode(box);
