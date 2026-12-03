@@ -1,0 +1,14 @@
+{
+	"admin/services/pon-healer": {
+		"title": "网络守护",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "pon-healer/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-pon-healer" ],
+			"fs": { "/usr/bin/pon-healer": "executable" }
+		}
+	}
+}

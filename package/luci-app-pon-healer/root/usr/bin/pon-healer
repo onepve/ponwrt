@@ -1,0 +1,872 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# ============================================================
+# 网络守护  pon-healer
+# ------------------------------------------------------------
+# 运行在光猫本体，由 procd 常驻（respawn 自动拉起）。
+# 不依赖任何外部主机，不需要 SSH 回到别的机器。
+#
+# 日志策略（关键）：
+#   - 一切正常时【不写任何日志】，零噪音，只更新状态文件里的心跳时间
+#   - 只有探测到故障、执行恢复、恢复成功/失败时才写日志
+#   - events.log   运行事件（故障判据、恢复动作、结果），按容量轮转
+#   - fault.log    故障现场取证，完整保留不轮转
+#
+# 自检项：
+#   1. 外网连通性   ping 多锚点，全灭才算断
+#   2. PON 注册态   ponctl：O5 / in-sync / optical
+#   3. PON MAC 误码 dmesg 中 MAC error 的增长率（唯一能在 PON 全绿时发现故障的线索）
+#   4. 光模块告警   los / alarm / warn / 光功率
+#
+# 恢复动作，只有两步，按顺序升级：
+#   第一步  重启 PON 线路（调 airoha-pon-debug restart，不断电不重启整机，PPPoE 自动重拨）
+#   第二步  重启整机（第一步连续两次都没救回来，才走这一步）
+#
+# 铁律：
+#   - 绝不改网络配置，只读状态 + 执行恢复
+#   - 绝不 dmesg -c，不破坏内核故障证据
+#   - 退避保护，防连环重启撞 BRAS 限速
+#   - 单实例锁，防两轮重叠
+# ============================================================
+
+STATE_DIR=/var/run/pon-healer
+# 日志与状态都放持久分区（/ 是 overlay，重启不丢）。
+# 放 /var/log、/var/run 都是 tmpfs，一重启全清空——断网时用户往往正是
+# 手动重启光猫才恢复，结果故障现场和事件记录同时被抹掉，事后什么都看不到。
+LOG_DIR=/root/pon-healer-log
+EVENTS_LOG=$LOG_DIR/events.log
+FAULT_LOG=$LOG_DIR/fault.log
+LOCK_FILE=$STATE_DIR/lock
+# 状态文件必须持久：界面上的「上次正常」「上次结果」「累计故障」都从这里读，
+# 放 tmpfs 的话每次重启都归零，等于没有历史。
+STATE_FILE=$LOG_DIR/state
+NOTIFY_CONF=/etc/pon-healer-notify.conf
+
+# 故障现场压缩包：存放在持久分区（/ 是 overlay，重启不丢）
+BUNDLE_DIR=/root/pon-healer-bundles
+BUNDLE_KEEP=8          # 最多保留几份（超出删最老）
+BUNDLE_MAX_KB=10240    # 单份超过此大小则不压缩，只留目录
+
+mkdir -p "$STATE_DIR" "$LOG_DIR"
+
+# ---------- 配置 ----------
+cfg() {
+	local val
+	val="$(uci -q get "pon-healer.main.$1")"
+	[ -n "$val" ] && echo "$val" || echo "$2"
+}
+
+load_config() {
+	ENABLED="$(cfg enabled 1)"
+	INTERVAL="$(cfg interval 60)"
+	FAIL_THRESHOLD="$(cfg fail_threshold 2)"
+	STEP1_BACKOFF="$(cfg pon_backoff 420)"
+	STEP2_BACKOFF="$(cfg reboot_backoff 1800)"
+	# 重启后等待恢复：等几轮、每轮多少秒。
+	# 这两项以前是死配置（代码里写死 4 20，uci 改了根本不生效），现在真正接上。
+	STEP1_ROUNDS="$(cfg pon_wait_rounds 4)"
+	STEP1_GAP="$(cfg pon_wait_gap 20)"
+	PING_TARGETS="$(cfg ping_targets '223.5.5.5 119.29.29.29 180.76.76.76')"
+	MAC_ERR_STORM="$(cfg mac_err_storm 30)"
+	# 第二步开关：第一步连续两次没救回来时，是否允许重启整机。
+	REBOOT_ALLOWED="$(cfg auto_reboot 1)"
+	# 自动恢复总开关
+	AUTO_ENABLED="$(cfg auto_recovery 1)"
+	true
+	LOG_MAX_KB="$(cfg log_max_kb 512)"
+	LOG_KEEP_LINES="$(cfg log_keep_lines 2000)"
+	FAULT_MAX_KB="$(cfg fault_max_kb 16384)"
+	# 演练模式：只走判断链路并记录将要执行的动作，不真的动手
+	DRY_RUN="$(cfg dry_run 0)"
+}
+
+# ---------- 日志 ----------
+# 只在异常/动作/结果时调用
+# 内部变量全部 local：log 会在主流程任意位置被调，
+# 绝不能污染调用方的变量
+log() {
+	local sz
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$EVENTS_LOG"
+	logger -t pon-healer "$*"
+	sz="$(wc -c < "$EVENTS_LOG" 2>/dev/null || echo 0)"
+	if [ "$sz" -gt $((LOG_MAX_KB * 1024)) ]; then
+		tail -n "$LOG_KEEP_LINES" "$EVENTS_LOG" > "$EVENTS_LOG.tmp" 2>/dev/null &&
+			mv "$EVENTS_LOG.tmp" "$EVENTS_LOG"
+	fi
+}
+
+# 故障现场取证：完整保留，不轮转
+# 仅在超出硬性容量上限（默认 16MB）时裁掉最老的一半，防写满 flash
+evidence() {
+	local sz total half
+	echo "$*" >> "$FAULT_LOG"
+	sz="$(wc -c < "$FAULT_LOG" 2>/dev/null || echo 0)"
+	if [ "$sz" -gt $((FAULT_MAX_KB * 1024)) ]; then
+		total="$(wc -l < "$FAULT_LOG" 2>/dev/null || echo 0)"
+		half=$((total / 2))
+		[ "$half" -lt 1 ] && half=1
+		tail -n "$half" "$FAULT_LOG" > "$FAULT_LOG.tmp" 2>/dev/null &&
+			mv "$FAULT_LOG.tmp" "$FAULT_LOG"
+		echo "$(date '+%Y-%m-%d %H:%M:%S') [取证日志超出容量上限，已裁掉最老部分]" >> "$FAULT_LOG"
+	fi
+}
+
+# ============================================================
+# 故障现场打包
+#
+# 铁律：必须在"故障发生的那一刻"抓，不能等恢复后再抓。
+#   PON 线路重启会把驱动寄存器和计数器清掉，恢复后抓到的是
+#   一份健康快照，对分析毫无价值。
+#
+# 包内每一项都带中文注释说明"这是什么、怎么看"，方便事后分析。
+# ============================================================
+bundle_snapshot() {
+	local reason="$1"
+	local ts dir f now_t
+	local _a _b _ra _rb _ta _tb
+
+	now_t="$(date '+%Y%m%d-%H%M%S')"
+	dir="$BUNDLE_DIR/fault-$now_t"
+	mkdir -p "$dir" || return 1
+
+	{
+		echo "# 光猫 PON 故障现场"
+		echo "采集时间: $(date '+%Y-%m-%d %H:%M:%S')"
+		echo "触发判据: $reason"
+		echo "系统运行: $(cat /proc/uptime | awk '{printf "%.0f 秒（约 %.1f 天）", $1, $1/86400}')"
+		echo "固件版本: $(cat /etc/openwrt_release 2>/dev/null | sed -n "s/DISTRIB_DESCRIPTION='\(.*\)'/\1/p")"
+		echo "内核: $(uname -r)"
+	} > "$dir/00-概要.txt" 2>&1
+
+	# ---- 1. 线路状态：PON 当前处于哪一步 ----
+	{
+		echo "# 线路状态（line）"
+		echo "# lifecycle: operational=正常工作 / WAIT_LINE_SYNC=等同步 / DOWN=断开"
+		echo "# optical_signal: 1=有光 0=无光（光纤断/OLT 关机）"
+		echo "# rx_start_count: 接收通道启动次数，每次掉线重连 +1"
+		echo
+		cat /sys/kernel/debug/airoha-xpon-pon0/line 2>/dev/null
+	} > "$dir/01-线路状态.txt" 2>&1
+
+	# ---- 2. 注册状态：ONU 与 OLT 的握手 ----
+	{
+		echo "# 注册状态（registration）"
+		echo "# onu_state: O1=未注册 O2=已发现 O3=已测距 O4=已激活 O5=正常工作"
+		echo "#   O1/O2/O3/O4 都属异常；O5 才是通"
+		echo "# ploamd_accepted/rejected: OLT 下发的管理消息接收/拒绝数"
+		echo "#   rejected 通常是 -EOPNOTSUPP（不支持的报文类型），属正常"
+		echo
+		cat /sys/kernel/debug/airoha-xpon-pon0/registration 2>/dev/null
+	} > "$dir/02-注册状态.txt" 2>&1
+
+	# ---- 3. 光模块：物理层健康度 ----
+	{
+		echo "# 光模块参数（frontend）"
+		echo "# rx_power_8472/tx_power_8472: SFF-8472 原始码值，单位 0.1μW"
+		echo "#   rx_power 换算式: 10*log10(码值/10000) dBm"
+		echo "#   正常范围: -8 ~ -27 dBm；低于 -27 说明光衰过大/光纤弯折"
+		echo "# temperature_8472: 原始码值 = 温度℃ * 256"
+		echo "# voltage_8472: 原始码值，单位 0.1mV"
+		echo "# tx_bias_8472: 激光器偏置电流，单位 2μA"
+		echo "# error: 非 0 表示光模块读数异常"
+		echo
+		cat /sys/kernel/debug/airoha-xpon-pon0/frontend 2>/dev/null
+	} > "$dir/03-光模块.txt" 2>&1
+
+	# ---- 4. 时钟同步：PON 物理层的命门 ----
+	{
+		echo "# 时钟同步（pcs）"
+		echo "# freqdet_locked: 1=频率锁定（关键！0 表示时钟失锁，必然掉线）"
+		echo "# freqdet/target: 实测/目标频偏，两者接近才正常"
+		echo "# xgtc_sync: in-sync=已同步 / hunt=正在搜索同步信号"
+		echo "# rx_fifo_reset_released: 1=接收 FIFO 已放开，0=卡死"
+		echo "# calibration_stage: 校准阶段，10=完成"
+		echo "# eo_fom: 眼图质量（Figure of Merit），越大越好"
+		echo "# phy_ready: 1=物理层就绪"
+		echo
+		cat /sys/kernel/debug/airoha-xpon-pon0/pcs 2>/dev/null
+	} > "$dir/04-时钟同步.txt" 2>&1
+
+	# ---- 5. 数据通路：判断"缓存跟不上"的关键 ----
+	{
+		echo "# 数据通路（datapath）—— 判断是否为流量拥塞的关键证据"
+		echo
+		echo "## 一、接收缓存是否溢出（对应'大流量把缓存冲爆'的说法）"
+		echo "# rx_descriptors_dropped: 主机侧接收描述符耗尽丢包数"
+		echo "#   0 = 缓存从未溢出，'缓存跟不上'的说法不成立"
+		echo "#   >0 且持续增长 = 确有拥塞，需要扩大环形缓冲区"
+		echo
+		echo "## 二、线路误码"
+		echo "# rx_crc_errors: CRC 校验错，>0 说明光路质量差"
+		echo
+		echo "## 三、发送侧"
+		echo "# tx_packets_submitted/completed: 提交/完成，两者不等说明发送卡住"
+		echo "# tx_packets_dropped: 发送丢弃"
+		echo "# tx_no_mapping: 无映射丢弃（通常是 VLAN 配置问题）"
+		echo
+		cat /sys/kernel/debug/airoha-xpon-pon0/datapath 2>/dev/null
+	} > "$dir/05-数据通路.txt" 2>&1
+
+	# ---- 6. MAC 层寄存器：硬件错误标志 ----
+	{
+		echo "# MAC 层寄存器（mac）—— 硬件级错误位"
+		echo "# fifo_error: FIFO 溢出标志（按位）"
+		echo "#   0x00008000 = RX_MBI_HEADER_OVERRUN（MBI 头溢出）"
+		echo "#   0x00000100 = RX_MBI_PAYLOAD_OVERRUN（MBI 载荷溢出）"
+		echo "#   0x00000080 = RX_MBI_HEADER_OVERRUN 变体"
+		echo "#   fifo_error 非 0 就是本次故障的硬件指纹，务必记录"
+		echo "# tx_error/rx_error: 收发错误计数"
+		echo "# mbi_mpi_stop: MBI 接口是否被强制停止，非 0 = 数据通路被掐断"
+		echo "# interrupt_enable: 中断使能掩码"
+		echo "#   0x00008000 位若为 0 = RX 溢出中断未使能（可能漏报故障）"
+		echo
+		cat /sys/kernel/debug/airoha-xpon-pon0/mac 2>/dev/null
+	} > "$dir/06-MAC寄存器.txt" 2>&1
+
+	# ---- 7. 加密状态 ----
+	{
+		echo "# 加密（crypto）"
+		echo "# activation_keys_programmed: 1=密钥已下发"
+		echo "# key_exchange_errors: 密钥交换错误数，>0 会导致注册失败"
+		echo
+		cat /sys/kernel/debug/airoha-xpon-pon0/crypto 2>/dev/null
+	} > "$dir/07-加密.txt" 2>&1
+
+	# ---- 8. 内核日志：故障瞬间的现场 ----
+	{
+		echo "# 内核日志（dmesg 中的 PON 相关，末 200 行）"
+		echo "# 注意: dmesg 是环形缓冲，长期运行后早期内容会被挤出"
+		echo
+		dmesg 2>/dev/null | grep -iE 'pon|airoha|xgpon|xgtc|mbi|overrun' | tail -200
+	} > "$dir/08-内核日志.txt" 2>&1
+
+	# ---- 9. 完整 dmesg 尾部（含非 PON 但时间相邻的报错）----
+	{
+		echo "# 内核日志尾部 100 行（不限 PON 关键字，看有无其它硬件报错）"
+		echo
+		dmesg 2>/dev/null | tail -100
+	} > "$dir/09-内核日志尾部.txt" 2>&1
+
+	# ---- 10. 光猫自身资源状况：回答"是不是我们跑的服务拖累的" ----
+	{
+		echo "# 系统资源 —— 回答'是不是光猫自己跑的东西拖垮的'"
+		echo
+		echo "## CPU 负载"
+		echo "# 4 核；load 超过 4.0 才算满载"
+		uptime
+		echo
+		echo "## 内存"
+		echo "# 看 MemAvailable，低于 20MB 才紧张"
+		free -m 2>/dev/null || cat /proc/meminfo | head -5
+		echo
+		echo "## 各进程 CPU/内存占用 TOP 10"
+		top -b -n 1 2>/dev/null | sed -n '4,16p'
+		echo
+		echo "## 连接跟踪表"
+		echo "# count 接近 max 会导致新连接被丢弃"
+		echo "count: $(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)"
+		echo "max:   $(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)"
+		echo
+		echo "## 磁盘占用"
+		df -h 2>/dev/null | grep -vE '^Filesystem'
+	} > "$dir/10-系统资源.txt" 2>&1
+
+	# ---- 11. 网络接口流量与丢包 ----
+	{
+		echo "# 网络接口统计 —— 判断流量大小与丢包位置"
+		echo "# 字段顺序: 收字节 收包数 收错误 收丢包 收fifo 收帧 | 发字节 发包数 发错误 发丢包"
+		echo "# pon0=物理口  pon0.41=上网  pon0.43=IPTV"
+		echo
+		cat /proc/net/dev 2>/dev/null
+		echo
+		echo "## 实时速率（采样 5 秒）"
+		_a="$(grep ' pon0:' /proc/net/dev 2>/dev/null | tr -s ' ' | cut -d' ' -f3,4,11)"
+		# 故障现场包是事后再看，多等 5 秒无妨；
+		# 但界面手动采集时不等待，避免按钮卡住
+		[ "${PH_BUNDLE_FAST:-0}" = "1" ] || sleep 5
+		_b="$(grep ' pon0:' /proc/net/dev 2>/dev/null | tr -s ' ' | cut -d' ' -f3,4,11)"
+		_ra="$(echo "$_a" | cut -d' ' -f1)"; _rb="$(echo "$_b" | cut -d' ' -f1)"
+		_ta="$(echo "$_a" | cut -d' ' -f3)"; _tb="$(echo "$_b" | cut -d' ' -f3)"
+		echo "下行: $(( (_rb - _ra) * 8 / 5000000 )) Mbps"
+		echo "上行: $(( (_tb - _ta) * 8 / 5000000 )) Mbps"
+		echo "收包速率: 约 $(( (_rb - _ra) / 5 )) pps"
+	} > "$dir/11-接口流量.txt" 2>&1
+
+	# ---- 12. 中断与软中断分布：单核瓶颈线索 ----
+	{
+		echo "# 中断与软中断 —— 看收包是否全压在单核（性能瓶颈线索）"
+		echo
+		echo "## 硬中断分布（各 CPU 处理次数）"
+		echo "# 若某网卡中断全在 CPU0，说明未做多核分散"
+		cat /proc/interrupts 2>/dev/null
+		echo
+		echo "## 软中断分布"
+		echo "# NET_RX 是收包处理；若几乎全在某一个核，该核是瓶颈"
+		cat /proc/softirqs 2>/dev/null | head -14
+	} > "$dir/12-中断分布.txt" 2>&1
+
+	# ---- 13. 谁在跑 ----
+	{
+		echo "# 光猫上运行的服务与进程"
+		echo
+		echo "## 开机自启服务"
+		ls /etc/rc.d/ 2>/dev/null | grep '^S'
+		echo
+		echo "## 当前进程（按内存排序）"
+		ps 2>/dev/null | head -40
+		echo
+		echo "## 监听端口"
+		netstat -lntup 2>/dev/null | head -25 || ss -lntup 2>/dev/null | head -25
+	} > "$dir/13-运行服务.txt" 2>&1
+
+	# ---- 14. 组播/IPTV 是否在大流量灌入 ----
+	{
+		echo "# 组播转单播（msd_lite）—— 持续灌流的潜在源头"
+		echo "# msd_lite 把 IPTV 组播转成单播给内网，会产生恒定入向流量"
+		echo
+		ps 2>/dev/null | grep '[m]sd_lite'
+		echo
+		echo "## VLAN 43（IPTV）累计收包"
+		grep 'pon0.43' /proc/net/dev 2>/dev/null
+		echo
+		echo "## 组播组"
+		cat /proc/net/igmp 2>/dev/null | head -20
+	} > "$dir/14-组播IPTV.txt" 2>&1
+
+	# ---- 15. 守护自己的状态与历史 ----
+	{
+		echo "# 网络守护自身状态"
+		echo
+		echo "## 守护配置"
+		uci show pon-healer 2>/dev/null
+		echo
+		echo "## 守护内部状态"
+		cat "$STATE_FILE" 2>/dev/null
+		echo
+		echo "## 最近事件日志（末 50 行）"
+		tail -50 "$EVENTS_LOG" 2>/dev/null
+		echo
+		echo "## 历史取证记录（末 100 行）"
+		tail -100 "$FAULT_LOG" 2>/dev/null
+	} > "$dir/15-守护状态.txt" 2>&1
+
+	# ---- 16. PPPoE 与上游 ----
+	{
+		echo "# PPPoE 与上游状态"
+		echo
+		echo "## wan 接口状态"
+		# 必须带 timeout：ubus 卡住时表现和 ponctl 卡死一样，
+		# 守护既不报错也不写日志，看起来"正常运行"实则什么都不做。
+		timeout 10 ubus call network.interface.wan status 2>/dev/null
+		echo
+		echo "## PPPoE 进程（etime 是本次会话已持续时间）"
+		ps -eo pid,etime,comm 2>/dev/null | grep '[p]ppd'
+		echo
+		echo "## 路由与默认网关"
+		ip route 2>/dev/null | head -10
+		echo
+		echo "## DNS"
+		cat /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null || cat /etc/resolv.conf 2>/dev/null
+	} > "$dir/16-PPPoE.txt" 2>&1
+
+	# ---- 17. 本次故障前后同小时的历史故障（若有）----
+	{
+		echo "# 历史故障时间分布"
+		echo "# 用于判断是否在固定时段复发（如晚高峰 == 流量相关）"
+		echo
+		grep -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}' "$FAULT_LOG" 2>/dev/null | sort | uniq -c | tail -30
+	} > "$dir/17-故障历史.txt" 2>&1
+
+	# ---- 打包 ----
+	local sz=0 line
+	for f in "$dir"/*.txt; do
+		[ -f "$f" ] || continue
+		line="$(wc -c < "$f" 2>/dev/null || echo 0)"
+		sz=$((sz + line))
+	done
+
+	if [ "$sz" -gt $((BUNDLE_MAX_KB * 1024)) ]; then
+		# 太大就只留目录（txt 本身已远小于此值，属兜底）
+		log "现场包过大（${sz} 字节），保留为目录不压缩"
+	else
+		( cd "$BUNDLE_DIR" && tar -czf "fault-$now_t.tar.gz" "fault-$now_t" 2>/dev/null && rm -rf "fault-$now_t" )
+	fi
+
+	# 只保留最近 BUNDLE_KEEP 份 ----
+	local cnt old
+	cnt="$(ls -1d "$BUNDLE_DIR"/fault-* 2>/dev/null | wc -l)"
+	if [ "$cnt" -gt "$BUNDLE_KEEP" ]; then
+		ls -1dt "$BUNDLE_DIR"/fault-* 2>/dev/null | tail -n +$((BUNDLE_KEEP + 1)) | while read -r old; do
+			rm -rf "$old"
+		done
+	fi
+
+	# 返回真实产物名（压缩成功是 .tar.gz，否则是目录名）
+	if [ -f "$BUNDLE_DIR/fault-$now_t.tar.gz" ]; then
+		echo "fault-$now_t.tar.gz"
+	else
+		echo "fault-$now_t"
+	fi
+	return 0
+}
+
+# ---------- 状态 ----------
+get_state() {
+	local val
+	val="$(sed -n "s/^$1=//p" "$STATE_FILE" 2>/dev/null | tail -1)"
+	[ -n "$val" ] && echo "$val" || echo "$2"
+}
+
+set_state() {
+	local tmp="$STATE_FILE.tmp"
+	sed "/^$1=/d" "$STATE_FILE" > "$tmp" 2>/dev/null
+	echo "$1=$2" >> "$tmp"
+	mv "$tmp" "$STATE_FILE"
+}
+
+now() { date +%s; }
+
+# ---------- 单实例锁 ----------
+# 只判断 /proc/$oldpid 是否存在是不够的：光猫 PID 空间小，重启后
+# PID 会被别的进程复用，锁文件里那个号又"活着"，于是每轮都静默
+# return 0 空转，界面上守护在跑、实际什么都不做，还不写任何日志。
+# 所以必须核对命令行里确实是 pon-healer 才算真占用。
+acquire_lock() {
+	local oldpid oldcmd
+	if [ -f "$LOCK_FILE" ]; then
+		oldpid="$(cat "$LOCK_FILE" 2>/dev/null)"
+		if [ -n "$oldpid" ] && [ -d "/proc/$oldpid" ]; then
+			oldcmd="$(tr '\0' ' ' < "/proc/$oldpid/cmdline" 2>/dev/null)"
+			case "$oldcmd" in
+				*pon-healer*) return 1 ;;
+			esac
+		fi
+		# 进程已消失，或那个 PID 已被别的程序复用 → 锁是死的，直接接管
+	fi
+	echo $$ > "$LOCK_FILE"
+	return 0
+}
+
+release_lock() { rm -f "$LOCK_FILE"; }
+
+# ---------- 探活 ----------
+# 注意：内部变量一律 local。这些函数在主流程里被调用，
+# 若用全局变量会覆盖调用方的同名变量（曾因 t 被覆盖成 IP，
+# 导致恢复后 $(( $(now) - t )) 算术报错、进程崩溃、恢复通知发不出去）。
+check_internet() {
+	local got=0 t
+	for t in $PING_TARGETS; do
+		ping -c 2 -W 2 "$t" >/dev/null 2>&1 && got=$((got + 1))
+	done
+	[ "$got" -gt 0 ] && return 0 || return 1
+}
+
+# 非破坏性读取：绝不清空内核环形缓冲
+dmesg_mac_err_count() {
+	local c
+	c="$(dmesg 2>/dev/null | grep -c 'XG-PON MAC error')"
+	[ -z "$c" ] && c=0
+	echo "$c"
+}
+
+# ---------- PON 取证 ----------
+# 输出：STATE|OPTICAL|XGTC|RX|LOS|MACERR
+# 同样全部 local：主流程要从这条输出里再切分 st/opt/xg/rx，
+# 若这里把全局 st/opt 改掉，调用方拿到的就是过时值。
+pon_probe() {
+	local json st opt xg rx los fe
+	# 必须带 timeout：PON 异常时 ponctl 会卡在内核里等驱动应答，
+	# 没有超时就会把整个守护永久挂住——表现正是「断网了但一条日志都没有」。
+	json="$(timeout 8 ponctl status --json 2>/dev/null)"
+	st=""; opt=""; xg=""; rx=""
+	if [ -n "$json" ]; then
+		st="$(echo "$json" | sed -n 's/.*"onu_state": *"\([^"]*\)".*/\1/p')"
+		opt="$(echo "$json" | sed -n 's/.*"optical_signal": *\([a-z]*\).*/\1/p')"
+		xg="$(echo "$json" | sed -n 's/.*"xgtc_sync": *"\([^"]*\)".*/\1/p')"
+		rx="$(echo "$json" | sed -n 's/.*"rx_power_dbm": *\(-\{0,1\}[0-9.]*\).*/\1/p')"
+	fi
+	[ -z "$st" ] && st="UNKNOWN"
+	[ -z "$opt" ] && opt="0"
+
+	los=0
+	fe="$(cat /sys/kernel/debug/airoha-xpon-pon0/frontend 2>/dev/null)"
+	[ -n "$fe" ] && los="$(echo "$fe" | sed -n 's/^error: *\([0-9]*\).*/\1/p')"
+	[ -z "$los" ] && los=0
+
+	echo "${st}|${opt}|${xg}|${rx}|${los}|$(dmesg_mac_err_count)"
+}
+
+# 把故障现场完整落到 fault.log
+snapshot_fault() {
+	local reason="$1"
+	{
+		echo "===== $(date '+%Y-%m-%d %H:%M:%S') 故障取证 ====="
+		echo "判据: $reason"
+		echo "--- ponctl status ---"
+		timeout 8 ponctl status 2>&1 | head -40
+		echo "--- debugfs/line ---"
+		cat /sys/kernel/debug/airoha-xpon-pon0/line 2>/dev/null
+		echo "--- debugfs/registration ---"
+		cat /sys/kernel/debug/airoha-xpon-pon0/registration 2>/dev/null
+		echo "--- debugfs/frontend ---"
+		cat /sys/kernel/debug/airoha-xpon-pon0/frontend 2>/dev/null
+		echo "--- debugfs/pcs ---"
+		cat /sys/kernel/debug/airoha-xpon-pon0/pcs 2>/dev/null
+		echo "--- dmesg (PON 相关, 末 60 行) ---"
+		dmesg 2>/dev/null | grep -iE 'pon|airoha|xgpon|xgtc' | tail -60
+		echo "--- wan 接口 ---"
+		timeout 10 ubus call network.interface.wan status 2>/dev/null | head -25
+		echo
+	} >> "$FAULT_LOG"
+}
+
+# ---------- 通知通道（与插件本体解耦） ----------
+# 通道配置全部来自 /etc/pon-healer-notify.conf，固件里只有 .example 模板，
+# 不含任何真实凭据。文件不存在或未启用时，本函数直接静默返回。
+
+# 读取通知配置项：ncfg <键> <默认值>
+ncfg() {
+	local val
+	val="$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*'\{0,1\}\([^']*\)'\{0,1\}[[:space:]]*$/\1/p" "$NOTIFY_CONF" 2>/dev/null | tail -1)"
+	[ -n "$val" ] && echo "$val" || echo "$2"
+}
+
+# URL 编码（busybox 无 jq/urlencode，用 awk 逐字节处理）
+# 注意：awk 按行读入，多行文本必须把换行显式编成 %0A，
+#       否则正文会被拼成一整行。
+# URL 编码：把任意文本转成可以直接放进 query 的形式。
+#
+# 这里不能用 awk —— awk 的 length()/substr() 在 UTF-8 下按字符计数，
+# 而网络上跑的是字节。通知正文全是中文，一旦用 awk 逐字符查 ord[] 表，
+# 查不到就取 0，编出来整串 %00，服务器收到的是空白。
+#
+# 改法：od 先把字节拆成一串十六进制，再逐字节判断；
+# ASCII 里可以直接出现的字符（0-9 A-Z a-z - . _ ~）用 od 反向还原成原字符，
+# 其余一律编成 %XX。
+urlenc() {
+	local hex out c raw
+	hex="$(od -An -v -tx1 | tr -d ' \n')"
+	out=""
+	while [ -n "$hex" ]; do
+		c="${hex%"${hex#??}"}"
+		hex="${hex#??}"
+		case "$c" in
+			# 不用转义的字符：直接还原成原文。
+			# 走八进制而不是 \x —— POSIX 的 printf %b 只认八进制转义，
+			# 用 \x 会被原样吐成反斜杠加字母。
+			2d|2e|5f|7e|3[0-9]|4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a-e])
+				raw="$(printf "\\$(printf '%03o' $((0x$c)))")"
+				out="$out$raw"
+				;;
+			20) out="$out%20" ;;
+			*) out="$out%$(printf '%s' "$c" | tr 'a-f' 'A-F')" ;;
+		esac
+	done
+	printf '%s' "$out"
+}
+
+# 发送网络恢复通知：notify <事件类型> <正文>
+#
+# 只发一件事：网络已经恢复正常，告诉您一声。
+# 断网期间不发 —— 外网本来就断了，发也发不出去，硬等超时只会耽误恢复。
+#
+# 只在恢复之后发一条。断网期间、重启动作之前都不发 ——
+# 用户明确要求"恢复通畅之后通知一条就完事"。
+notify() {
+	local body="$1"
+	local en url tmo
+
+	[ -f "$NOTIFY_CONF" ] || return 0
+	en="$(ncfg enabled 0)"
+	[ "$en" = "1" ] || return 0
+
+	# 是否允许推送
+	[ "$(ncfg notify_on_recover 1)" = "1" ] || return 0
+
+	# 推送地址是【一整条 URL】，token 就在地址里，不再拆成两个字段。
+	# 之所以改成这样：
+	#   1. 拆开以后界面要自己拼、保存前要自己合，任何一处正则不严就会把
+	#      token 拼丢或者拼重，用户看到的就是"保存了但不生效"。
+	#   2. 各家推送服务的鉴权位置并不统一，有的在 query（?token=xxx），
+	#      有的在路径里（/push/xxxx/）。拆成"地址 + token"等于强迫
+	#      所有服务都长成同一种样子，根本套不上。
+	#   3. 用户原本就是从服务商那里复制来一整条，拆开来纯属自找麻烦。
+	url="$(ncfg url '')"
+	[ -n "$url" ] || return 0
+	tmo="$(ncfg timeout 10)"
+
+	# 标题 = 前缀-设备名，便于一眼看出是哪台设备发来的
+	local title
+	title="$(ncfg title_prefix '光猫网络守护')"
+	title="$title-$(cat /proc/sys/kernel/hostname 2>/dev/null)"
+
+	# 拼最终地址：地址里已经有 ? 就用 & 接参数，没有就用 ? 起头。
+	# 原来写死 "${url}&title=" —— 地址里若本来没有被识别成带参数，
+	# 拼出来就是 ".../message&title=..."，路径整个作废，请求必然发不出去。
+	case "$url" in
+		*\?*) sep='&' ;;
+		*)     sep='?' ;;
+	esac
+	local full_url="${url}${sep}title=$(printf '%s' "$title" | urlenc)&text=$(printf '%s' "$body" | urlenc)"
+
+	# 必须带标准浏览器 UA，否则 Cloudflare 后置网关会 403
+	# 网络刚恢复时可能还有短暂不稳，最多试 3 次（间隔 5 秒）
+	UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+	local i=1 ok=0
+	while [ "$i" -le 3 ]; do
+		if wget -q -O /dev/null --timeout="$tmo" --header="User-Agent: $UA" "$full_url" 2>/dev/null; then
+			ok=1
+			break
+		fi
+		[ "$i" -lt 3 ] && sleep 5
+		i=$((i + 1))
+	done
+
+	if [ "$ok" = "1" ]; then
+		log "网络恢复通知已发送"
+	else
+		log "网络恢复通知发送失败（已重试 3 次）"
+	fi
+}
+
+# ---------- 恢复动作 ----------
+pon_line_restart() {
+	local rc
+	if [ "$DRY_RUN" = "1" ]; then
+		log "[演练] 将执行第一步：重启 PON 线路（未真的执行）"
+		return 0
+	fi
+	log "第一步：重启 PON 线路"
+	# 必须带超时：驱动卡死时 airoha-pon-debug 会卡在 unbind/rebind 里不返回，
+	# 守护跟着一起挂住，之后既不探活也不写日志，只能人工重启光猫。
+	timeout 90 /usr/libexec/airoha-pon-debug restart >/dev/null 2>&1
+	rc=$?
+	[ "$rc" = "124" ] && log "PON 线路重启超时（90 秒未返回，驱动可能卡死）"
+	return 0
+}
+
+system_reboot() {
+	if [ "$DRY_RUN" = "1" ]; then
+		log "[演练] 将执行第二步：重启整机（未真的执行）"
+		return 0
+	fi
+	log "第二步：重启整机"
+	sync
+	reboot
+}
+
+wait_recovery() {
+	local rounds="$1" gap="$2" i=1
+	# 演练模式不等待，直接返回失败，好把逐级升级链路一次走完
+	[ "$DRY_RUN" = "1" ] && return 1
+	while [ "$i" -le "$rounds" ]; do
+		sleep "$gap"
+		check_internet && return 0
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# ---------- 主巡检 ----------
+one_cycle() {
+	acquire_lock || return 0
+	trap 'release_lock' EXIT
+
+	# 心跳：每轮开头就记一次。万一某轮卡在驱动里（比如 ponctl 不返回），
+	# 这个时间戳就停在原地，界面上一眼能看出「守护不动了」，
+	# 而不是像以前那样看着「运行中」却什么都查不到。
+	set_state last_cycle "$(now)"
+
+	# ---- 正常路径：外网通，什么都不写，只更新心跳 ----
+	if check_internet; then
+		if [ "$(get_state fail_streak 0)" -gt 0 ]; then
+			log "外网已恢复（本轮探活正常）"
+			set_state last_result recovered
+		fi
+		set_state fail_streak 0
+		set_state fault_phase none
+		set_state last_key ''
+		set_state last_ok "$(now)"
+		# 误码计数同步基线，正常时不产生任何日志
+		set_state last_macerr "$(dmesg_mac_err_count)"
+		release_lock
+		return 0
+	fi
+
+	# ---- 故障路径 ----
+	streak="$(get_state fail_streak 0)"
+	streak=$((streak + 1))
+	set_state fail_streak "$streak"
+
+	# 连续失败但未到阈值：只累积计数，不写日志（防瞬时抖动刷屏）
+	if [ "$streak" -lt "$FAIL_THRESHOLD" ]; then
+		release_lock
+		return 0
+	fi
+
+	# 取证只在故障确认后的首轮做；后续轮次若判据没变化，不重复取证、不刷日志
+	phase="$(get_state fault_phase none)"
+	cur_phase="probing"
+
+	probe="$(pon_probe)"
+	st="$(echo "$probe" | cut -d'|' -f1)"
+	opt="$(echo "$probe" | cut -d'|' -f2)"
+	xg="$(echo "$probe" | cut -d'|' -f3)"
+	rx="$(echo "$probe" | cut -d'|' -f4)"
+	los="$(echo "$probe" | cut -d'|' -f5)"
+	macerr="$(echo "$probe" | cut -d'|' -f6)"
+
+	# 误码增量：环形缓冲回绕时读数会变小，此时不判增量
+	prev="$(get_state last_macerr x)"
+	set_state last_macerr "$macerr"
+	if [ "$prev" = "x" ]; then
+		err_delta=0
+	elif [ "$macerr" -lt "$prev" ]; then
+		err_delta=0
+	else
+		err_delta=$((macerr - prev))
+	fi
+
+	reason="PON=${st} optical=${opt} xgtc=${xg} rx=${rx}dBm los=${los} MACerr=${macerr} 增量=${err_delta}"
+
+	# 判据指纹：只取离散状态，不含会抖动的模拟量（光功率小数位每轮都在跳）
+	storm=ok
+	[ "$err_delta" -ge "$MAC_ERR_STORM" ] && storm=storm
+	key="${st}|${opt}|${xg}|${los}|${storm}"
+
+	# 只在故障首次确认、或离散判据真的变化时取证+记日志
+	if [ "$phase" != "probing" ] || [ "$(get_state last_key '')" != "$key" ]; then
+		log "外网不通（连续 ${streak} 轮），现场: $reason"
+		snapshot_fault "$reason"
+		# 故障现场打包：必须在重启前做。
+		# PON 线路重启会清掉驱动寄存器和计数器，恢复后再抓只剩健康快照，
+		# 对定位根因毫无价值。
+		local bundle
+		bundle="$(bundle_snapshot "$reason")"
+		if [ -n "$bundle" ]; then
+			log "故障现场已打包: $bundle"
+			set_state last_bundle "$bundle"
+		else
+			log "故障现场打包失败"
+			set_state last_bundle ''
+		fi
+		set_state last_key "$key"
+		set_state last_fault "$(now)"
+	fi
+	set_state fault_phase probing
+
+	pon_bad=0
+	[ "$st" != "O5" ] && pon_bad=1
+	[ "$opt" = "false" ] && pon_bad=1
+	[ "$xg" != "in-sync" ] && pon_bad=1
+	[ "$los" != "0" ] && pon_bad=1
+	[ "$err_delta" -ge "$MAC_ERR_STORM" ] && pon_bad=1
+
+	t="$(now)"
+
+	# ---- 第一步：重启 PON 线路 ----
+	# 重启后 PPPoE 会自动断开重拨，无需额外再拨号
+	if [ "$AUTO_ENABLED" != "1" ]; then
+		log "自动恢复已关闭，等待人工处理"
+		release_lock
+		return 0
+	fi
+
+	pon_fail_count="$(get_state pon_fail_count 0)"
+	last_pon_restart="$(get_state last_pon_restart 0)"
+	if [ $((t - last_pon_restart)) -ge "$STEP1_BACKOFF" ]; then
+		set_state last_pon_restart "$t"
+		set_state pon_restart_at "$t"
+		# 此处不发通知：断网时外网本来就不通，通知必然发不出去
+		pon_line_restart
+		if wait_recovery "$STEP1_ROUNDS" "$STEP1_GAP"; then
+			set_state last_result pon_restart_recovered
+			set_state pon_fail_count 0
+			local cost=$(( $(now) - t ))
+			local dur=$(( $(now) - $(get_state last_fault "$t") ))
+			# 恢复后重新探测一次真实线路状态。
+			# 不能用上面那个 $st —— 它是"断网判定时"的值（通常是 O1），
+			# 直接拼进"当前状态"会固定写成 PON=O1，自相矛盾。
+			local after after_st after_opt after_xg _rest
+			after="$(pon_probe)"
+			after_st="${after%%|*}"
+			_rest="${after#*|}"
+			after_opt="${_rest%%|*}"
+			_rest="${_rest#*|}"
+			after_xg="${_rest%%|*}"
+			# 现场包名（故障确认时已生成），用于事后分析
+			local bname
+			bname="$(get_state last_bundle '')"
+			log "PON 线路重启已恢复（PPPoE 已自动重拨，耗时 ${cost} 秒）"
+			evidence "结果: PON 线路重启已恢复（耗时 ${cost} 秒）"
+			notify "网络已恢复
+恢复时间: $(date '+%Y-%m-%d %H:%M:%S')
+恢复方式: PON 线路重启（PPPoE 已自动重拨）
+故障持续: 约 ${dur} 秒
+故障判据: PON=${st} 光信号=${opt} 同步=${xg} 光功率=${rx}dBm 误码增量=${err_delta}
+恢复后状态: PON=${after_st} 光信号=${after_opt} 同步=${after_xg}
+故障现场: ${bname:-未生成}"
+			release_lock
+			return 0
+		fi
+		pon_fail_count=$((pon_fail_count + 1))
+		set_state pon_fail_count "$pon_fail_count"
+		log "第一步重启 PON 线路未恢复（累计 ${pon_fail_count} 次）"
+		evidence "结果: 第一步重启 PON 线路未恢复（累计 ${pon_fail_count} 次）"
+	fi
+
+	# ---- 第二步：重启整机 ----
+	if [ "$pon_fail_count" -ge 2 ] && [ "$REBOOT_ALLOWED" = "1" ]; then
+		last_reboot="$(get_state last_reboot 0)"
+		if [ $((t - last_reboot)) -ge "$STEP2_BACKOFF" ]; then
+			set_state last_reboot "$t"
+			set_state last_result reboot_pending
+			evidence "结果: 第一步连续失败，触发第二步整机重启"
+			# 同样不发通知：此时仍处于断网状态，发不出去只会拖慢重启
+			system_reboot
+		fi
+	fi
+
+	release_lock
+}
+
+# ---------- 主循环 ----------
+main() {
+	load_config
+	[ "$ENABLED" = "1" ] || exit 0
+	log "守护已启动 (pid=$$)，间隔 ${INTERVAL}s，自动重启整机=$([ "$REBOOT_ALLOWED" = "1" ] && echo 开启 || echo 关闭)"
+	while true; do
+		load_config
+		[ "$ENABLED" = "1" ] || { log "已在界面关闭，守护退出"; exit 0; }
+		one_cycle
+		sleep "$INTERVAL"
+	done
+}
+
+# ---------- 命令行入口 ----------
+# 界面（rpcd）要直接复用这里的取证打包能力，所以给一个正式入口，
+# 调用方不需要用 sed 从脚本里抠函数文本。
+# 注意：用 sed 按 "/^func()/,/^}/" 抽函数会截断——函数体里有
+# "} > \"$dir/xx.txt\" 2>&1" 这种行首花括号，第一次就停住了（踩过）。
+case "$1" in
+	bundle-snapshot)
+		shift
+		load_config
+		mkdir -p "$BUNDLE_DIR" 2>/dev/null
+		# 命令行/界面调用一律不进 5 秒采样等待，按钮才不卡
+		PH_BUNDLE_FAST=1
+		bundle_snapshot "${1:-命令行采集}"
+		exit $?
+		;;
+	bundle-list)
+		ls -1dt "$BUNDLE_DIR"/fault-* 2>/dev/null
+		exit 0
+		;;
+	cycle-once)
+		load_config
+		one_cycle
+		exit 0
+		;;
+esac
+
+main "$@"

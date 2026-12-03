@@ -1,0 +1,78 @@
+#!/bin/sh
+# 把通知配置文件与守护配置加入 sysupgrade 保留清单
+# 注意：只追加，不覆盖系统原有条目（tailscale 等必须留着）
+F=/etc/sysupgrade.conf
+[ -f "$F" ] || touch "$F"
+
+add() {
+	grep -qxF "$1" "$F" 2>/dev/null || echo "$1" >> "$F"
+}
+
+add /etc/pon-healer-notify.conf
+add /etc/config/pon-healer
+# 日志与故障现场包也在 overlay 上，刷机默认会被清空。
+# 断网时守护抓下来的现场如果刷机就丢，等于白抓，必须一起保留。
+add /root/pon-healer-log/
+add /root/pon-healer-bundles/
+
+# ---------------------------------------------------------------
+# 守护配置：以固件里那份为准
+# ---------------------------------------------------------------
+# 这份固件是私家固件，/etc/config/pon-healer 的内容由我们自己在
+# repo/files/etc/config/pon-healer 写死并随固件带上（两步全开）。
+#
+# 麻烦在于 sysupgrade：/lib/upgrade/keep.d/base-files 里写着
+#   /etc/config/
+# 整个配置目录都在保留清单里，刷机时光猫上那份旧配置会被备份、再原样
+# 盖回来，把固件里新带的那份顶掉 —— 于是"改了配置、刷了机，却还是旧值"。
+#
+# 所以这里不问旧值、不做字段换算，只做一件事：判定光猫上那份是不是
+# 我们当前这版，不是就拿固件里的整份替换掉。旧的那份直接丢弃，
+# 不做备份 —— 旧世代的键名与语义都已作废，留着只会让人翻错。
+cfg=/etc/config/pon-healer
+cur=/rom/etc/config/pon-healer		# 本次固件自带的那份（只读）
+
+need_replace() {
+	[ -f "$cfg" ] || return 0			# 压根没有，直接铺
+	# 有旧世代字段（auto_level / l2_* / l3_*）→ 一定是老配置
+	grep -qE '^[[:space:]]*option[[:space:]]+(auto_level|l2_[a-z]+|l3_[a-z]+)[[:space:]]' "$cfg" && return 0
+	# 缺当前这套键里的任何一个 → 也换掉
+	for k in auto_recovery auto_reboot pon_backoff reboot_backoff \
+	         pon_wait_rounds pon_wait_gap fault_max_kb; do
+		grep -qE "^[[:space:]]*option[[:space:]]+$k[[:space:]]" "$cfg" || return 0
+	done
+	return 1
+}
+
+if [ -f "$cur" ]; then
+	need_replace && cp -f "$cur" "$cfg"
+	uci -q commit pon-healer 2>/dev/null
+fi
+
+# ---------------------------------------------------------------
+# 老的通知配置里有个 channel 字段，从来没被代码读过
+# （通道类型是靠 url 体现的），删掉免得误导。
+# ---------------------------------------------------------------
+NC=/etc/pon-healer-notify.conf
+if [ -f "$NC" ] && grep -q "^channel=" "$NC"; then
+	sed -i "/^channel=/d" "$NC"
+fi
+
+# ---------------------------------------------------------------
+# 通知标题与文件抬头里还留着旧名「自愈」——统一改成「网络守护」
+# ---------------------------------------------------------------
+# 这个文件在 sysupgrade 保留名单里（见上面 add 那一行），刷机不会动它，
+# 所以旧标题会一直跟着设备走，通知推出去抬头还是老名字。只能在这儿改。
+#
+# 判据是"含有自愈"，不写死整句：早先的默认值是「光猫自愈」，
+# 后来改成了「光猫网络守护」，中途还可能被人手改成别的写法。
+# 只要还带旧词就整条换成当前默认值，改完写回文件。
+if [ -f "$NC" ]; then
+	if grep -q "自愈" "$NC"; then
+		sed -i "s/^title_prefix=.*/title_prefix='光猫网络守护'/" "$NC"
+		sed -i "1s/PON 自愈守护/网络守护/" "$NC"
+		sed -i "1s/光猫自愈守护/网络守护/" "$NC"
+	fi
+fi
+
+exit 0

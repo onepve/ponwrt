@@ -1,0 +1,32 @@
+{
+	"luci-app-pon-healer": {
+		"description": "Grant access to PON self-healing daemon status and logs, and to the recovery notification settings",
+		"read": {
+			"uci": [ "pon-healer" ],
+			"file": {
+				"/usr/libexec/pon-healer-rpcd status": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd logs *": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd stats": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd params": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd notify_get": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd bundles": [ "exec" ],
+				"/tmp/pon-debug.tar.gz": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "pon-healer" ],
+			"file": {
+				"/usr/libexec/pon-healer-rpcd notify_set *": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd logs_clear *": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd bundle_snapshot": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd bundle_prepare *": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd bundle_delete *": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd action_pon_restart": [ "exec" ],
+				"/usr/libexec/pon-healer-rpcd action_reboot *": [ "exec" ],
+				"/etc/init.d/pon-healer restart": [ "exec" ],
+				"/etc/init.d/pon-healer start": [ "exec" ],
+				"/etc/init.d/pon-healer stop": [ "exec" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,32 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=96
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/pon-healer
+
+start_service() {
+	local enabled
+	enabled="$(uci -q get pon-healer.main.enabled)"
+	[ -z "$enabled" ] && enabled=1
+	[ "$enabled" = "1" ] || return 0
+
+	mkdir -p /var/run/pon-healer /root/pon-healer-log
+	# 日志目录在 overlay 上，属敏感取证数据，只给 root
+	chmod 700 /root/pon-healer-log 2>/dev/null
+
+	procd_open_instance
+	procd_set_param command "$PROG"
+	# 崩溃后 5 秒拉起，1 小时内最多 10 次
+	procd_set_param respawn 3600 5 10
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param limits core="0 0"
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "pon-healer"
+}

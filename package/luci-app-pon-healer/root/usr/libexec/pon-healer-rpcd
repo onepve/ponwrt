@@ -1,0 +1,446 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# rpcd 后端：给 LuCI 界面提供 状态查询 / 服务控制 / 日志读取
+# 输出 JSON，供前端 ubus call luci.ponhealer <method> 调用
+
+. /lib/functions.sh
+
+STATE_DIR=/var/run/pon-healer
+# 与守护本体保持一致：日志、状态都落在 overlay 持久分区，重启不丢
+LOG_DIR=/root/pon-healer-log
+STATE_FILE=$LOG_DIR/state
+EVENTS_LOG=$LOG_DIR/events.log
+FAULT_LOG=$LOG_DIR/fault.log
+
+json_escape() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/ /g' | tr -d '\r'
+}
+
+get_state() {
+	local val
+	val="$(sed -n "s/^${1}=//p" "$STATE_FILE" 2>/dev/null | tail -1)"
+	[ -n "$val" ] && echo "$val" || echo "${2}"
+}
+
+now() { date +%s; }
+
+# 人话时间差
+ago() {
+	local ts="$1" t
+	[ -z "$ts" ] && { echo ""; return; }
+	[ "$ts" = "0" ] && { echo ""; return; }
+	t=$(now)
+	d=$((t - ts))
+	[ "$d" -lt 0 ] && d=0
+	if [ "$d" -lt 60 ]; then echo "${d} 秒前"
+	elif [ "$d" -lt 3600 ]; then echo "$((d / 60)) 分钟前"
+	elif [ "$d" -lt 86400 ]; then echo "$((d / 3600)) 小时前"
+	else echo "$((d / 86400)) 天前"
+	fi
+}
+
+service_running() {
+	pgrep -f "/usr/bin/pon-healer" >/dev/null 2>&1
+}
+
+# ---------- 状态 ----------
+status() {
+	local enabled running interval auto_recovery auto_reboot
+	local last_ok last_result streak
+	local state_l1 state_l2 state_l3
+	local total_err fail_count lc
+
+	enabled="$(uci -q get pon-healer.main.enabled)"
+	[ -z "$enabled" ] && enabled=1
+	interval="$(uci -q get pon-healer.main.interval)"
+	[ -z "$interval" ] && interval=60
+	auto_recovery="$(uci -q get pon-healer.main.auto_recovery)"
+	[ -z "$auto_recovery" ] && auto_recovery=1
+	auto_reboot="$(uci -q get pon-healer.main.auto_reboot)"
+	[ -z "$auto_reboot" ] && auto_reboot=1
+
+	running=0
+	service_running && running=1
+
+	last_ok="$(get_state last_ok 0)"
+	lc="$(get_state last_cycle 0)"
+	last_result="$(get_state last_result none)"
+	streak="$(get_state fail_streak 0)"
+	# 累计硬件错误数：守护把 dmesg 里的 MAC 错误计数写在 state 的 last_macerr，
+	# 原来这里读的是一个从来没人写过的 $STATE_DIR/macerr，界面上永远显示 0。
+	total_err="$(get_state last_macerr 0)"
+	case "$total_err" in ''|*[!0-9]*) total_err=0 ;; esac
+
+	# 最近一次恢复动作时间
+	local ll2 ll3
+	ll2="$(get_state last_l2 0)"; ll3="$(get_state last_l3 0)"
+	local last_action=0 last_action_name=""
+	[ "$ll2" -gt "$last_action" ] && { last_action=$ll2; last_action_name="PON 线路重启"; }
+	[ "$ll3" -gt "$last_action" ] && { last_action=$ll3; last_action_name="整机重启"; }
+
+	# 实时 PON 快照
+	# 必须带 timeout：PON 异常时 ponctl 会卡在内核等驱动应答，
+	# 不设超时会让整个页面请求挂住（界面一直转圈，最后超时报错）。
+	local pst popt pxg prx plos
+	json="$(timeout 8 ponctl status --json 2>/dev/null)"
+	pst="$(echo "$json" | sed -n 's/.*"onu_state": *"\([^"]*\)".*/\1/p')"
+	popt="$(echo "$json" | sed -n 's/.*"optical_signal": *\([a-z]*\).*/\1/p')"
+	pxg="$(echo "$json" | sed -n 's/.*"xgtc_sync": *"\([^"]*\)".*/\1/p')"
+	prx="$(echo "$json" | sed -n 's/.*"rx_power_dbm": *\(-\{0,1\}[0-9.]*\).*/\1/p')"
+	[ -z "$pst" ] && pst="UNKNOWN"
+
+	printf '{'
+	printf '"enabled":%s,' "$enabled"
+	printf '"running":%s,' "$running"
+	printf '"interval":%s,' "$interval"
+	printf '"auto_recovery":%s,"auto_reboot":%s,' "$auto_recovery" "$auto_reboot"
+	printf '"fail_streak":%s,' "$streak"
+	printf '"total_err":%s,' "$total_err"
+	printf '"last_ok":%s,' "$last_ok"
+	printf '"last_ok_ago":"%s",' "$(ago "$last_ok")"
+	printf '"last_result":"%s",' "$(json_escape "$last_result")"
+	printf '"last_action":"%s",' "$(json_escape "$last_action_name")"
+	printf '"last_action_ago":"%s",' "$(ago "$last_action")"
+	# 心跳：守护每轮开头更新一次。卡住不动时这里会停住，
+	# 这是判断「守护还活着」的唯一可靠依据（进程在跑不代表在工作）。
+	printf '"last_cycle":%s,' "${lc:-0}"
+	printf '"last_cycle_ago":"%s",' "$(ago "${lc:-0}")"
+	# 前端判断「心跳是否停滞」需要秒数，字符串"约 3 分钟前"无法比较
+	if [ "${lc:-0}" -gt 0 ] 2>/dev/null; then
+		printf '"last_cycle_ago_sec":%s,' "$(( $(now) - lc ))"
+	else
+		printf '"last_cycle_ago_sec":0,'
+	fi
+	printf '"pon_state":"%s",' "$(json_escape "$pst")"
+	printf '"pon_optical":"%s",' "$(json_escape "$popt")"
+	printf '"pon_xgtc":"%s",' "$(json_escape "$pxg")"
+	printf '"pon_rx":"%s",' "$(json_escape "$prx")"
+	printf '"events_size":%s,' "$(file_size "$EVENTS_LOG")"
+	printf '"fault_size":%s' "$(file_size "$FAULT_LOG")"
+	printf '}'
+}
+
+# 文件大小，不存在时返回 0（避免 wc 报错污染 JSON）
+file_size() {
+	[ -f "$1" ] && wc -c < "$1" 2>/dev/null || echo 0
+}
+
+# ---------- 日志读取 ----------
+# 参数：kind=events|fault, lines=行数
+logs() {
+	local kind lines file
+	kind="${1:-events}"
+	lines="${2:-200}"
+	case "$kind" in
+		fault) file="$FAULT_LOG" ;;
+		*) file="$EVENTS_LOG" ;;
+	esac
+	if [ ! -f "$file" ]; then
+		printf '{"lines":[]}'
+		return
+	fi
+	# 用 awk 一次成型，避免管道子 shell 里变量丢失
+	tail -n "$lines" "$file" 2>/dev/null | awk '
+		BEGIN { printf "{\"lines\":[" ; first = 1 }
+		{
+			gsub(/\\/, "\\\\") ; gsub(/"/, "\\\"") ; gsub(/	/, " ") ; sub(/\r/, "")
+			if (!first) printf ","
+			first = 0
+			printf "\"%s\"", $0
+		}
+		END { printf "]}" }
+	'
+}
+
+# ---------- 日志清空 ----------
+# 参数：kind=events|fault|all
+# 只截断文件、不删除，避免守护进程持有已删文件的句柄继续写进黑洞。
+logs_clear() {
+	local kind
+	kind="${1:-all}"
+	case "$kind" in
+		events) : > "$EVENTS_LOG" 2>/dev/null ;;
+		fault)  : > "$FAULT_LOG" 2>/dev/null ;;
+		all)    : > "$EVENTS_LOG" 2>/dev/null ; : > "$FAULT_LOG" 2>/dev/null ;;
+		*) printf '{"error":"unknown kind"}' ; return 1 ;;
+	esac
+	printf '{"ok":true,"cleared":"%s"}' "$kind"
+}
+
+# ---------- 状态统计（给界面上半部分用） ----------
+stats() {
+	local l2 l3 boot
+	l2="$(get_state last_l2 0)"
+	l3="$(get_state last_l3 0)"
+	printf '{"pon_restart_ago":"%s","reboot_ago":"%s","uptime":"%s"}' \
+		"$(ago "$l2")" "$(ago "$l3")" \
+		"$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null)"
+}
+
+# ---------- 通知通道配置读写 ----------
+NOTIFY_CONF=/etc/pon-healer-notify.conf
+
+# 取配置项
+ncfg() {
+	local val
+	val="$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*'\{0,1\}\([^']*\)'\{0,1\}[[:space:]]*$/\1/p" "$NOTIFY_CONF" 2>/dev/null | tail -1)"
+	[ -n "$val" ] && echo "$val" || echo "$2"
+}
+
+# 读通知配置
+# 整条地址里的 token 一律以 *** 下发，界面不接触明文；
+# 保存时原样带回 *** 就表示"没改"，后端沿用真值。
+notify_get() {
+	local en url tmo rec tp
+
+	en="$(ncfg enabled 0)"
+	url="$(ncfg url '')"
+	tmo="$(ncfg timeout 10)"
+	rec="$(ncfg notify_on_recover 1)"
+	tp="$(ncfg title_prefix '光猫网络守护')"
+
+	local configured=0
+	[ -f "$NOTIFY_CONF" ] && configured=1
+
+	# 地址里的 token 用 *** 遮住再下发：界面上不需要看到明文，
+	# 但也不再拆成单独字段 —— 用户只维护一整条地址。
+	# 保存时若这一位还是 ***，后端会把真实地址原样写回，不会被覆盖掉。
+	local shown=""
+	if [ -n "$url" ]; then
+		shown="$(printf '%s' "$url" | sed -E 's#(token=)[^&]*#\1***#g')"
+	fi
+
+	printf '{"configured":%s,"enabled":"%s","url":"%s","timeout":"%s","title_prefix":"%s","notify_on_recover":"%s"}' \
+		"$configured" "$(json_escape "$en")" "$(json_escape "$shown")" \
+		"$(json_escape "$tmo")" "$(json_escape "$tp")" "$(json_escape "$rec")"
+}
+
+notify_set() {
+	local en="$1" url="$2" tp="$3" tmo="$4" rec="$5"
+
+	# 地址为空、或仍是带 *** 的遮罩形态，说明用户没改这一栏，
+	# 沿用配置里真实的那一条（否则一保存就把 token 抹成字面 ***）。
+	if [ -z "$url" ] || printf '%s' "$url" | grep -q '\*\*\*'; then
+		url="$(ncfg url '')"
+	fi
+
+	# 只接受 http/https 开头的整条地址，杜绝把一堆乱码写进配置
+	case "$url" in
+		http://*|https://*) ;;
+		*) return 1 ;;
+	esac
+
+	en="$(printf '%s' "$en" | tr -dc '01')"
+	[ -z "$en" ] && en=0
+	rec="$(printf '%s' "$rec" | tr -dc '01')"
+	[ -z "$rec" ] && rec=1
+	tmo="$(printf '%s' "$tmo" | tr -dc '0-9')"
+	[ -z "$tmo" ] && tmo=10
+	# 标题去掉会破坏单引号语法的字符
+	tp="$(printf '%s' "$tp" | tr -d "'\n\r")"
+	[ -z "$tp" ] && tp='光猫网络守护'
+
+	{
+		echo "# 网络守护 · 网络恢复通知通道"
+		echo "# 由界面自动生成，改完立刻生效，不需要重启守护。"
+		echo "# 这个文件与插件本体分开存放，导出备份时可以单独带走，"
+		echo "# 也可以整体删掉换一份；插件包里不含任何真实凭据。"
+		echo "enabled='$en'"
+		echo "url='$url'"
+		echo "title_prefix='$tp'"
+		echo "timeout='$tmo'"
+		echo "notify_on_recover='$rec'"
+	} > "$NOTIFY_CONF.tmp" 2>/dev/null || return 1
+
+	mv "$NOTIFY_CONF.tmp" "$NOTIFY_CONF"
+	chmod 600 "$NOTIFY_CONF" 2>/dev/null
+	printf '{"ok":1}'
+}
+
+	# 守护参数（供界面显示工作原理里的实时数值，避免写死与实际配置脱节）
+	params() {
+		local iv th ar re ponb rebb rounds gap ms lmk lkl
+		iv="$(uci -q get pon-healer.main.interval 2>/dev/null)"; [ -z "$iv" ] && iv=60
+		th="$(uci -q get pon-healer.main.fail_threshold 2>/dev/null)"; [ -z "$th" ] && th=2
+		ar="$(uci -q get pon-healer.main.auto_recovery 2>/dev/null)"; [ -z "$ar" ] && ar=1
+		re="$(uci -q get pon-healer.main.auto_reboot 2>/dev/null)"; [ -z "$re" ] && re=1
+		ponb="$(uci -q get pon-healer.main.pon_backoff 2>/dev/null)"; [ -z "$ponb" ] && ponb=420
+		rebb="$(uci -q get pon-healer.main.reboot_backoff 2>/dev/null)"; [ -z "$rebb" ] && rebb=1800
+		rounds="$(uci -q get pon-healer.main.pon_wait_rounds 2>/dev/null)"; [ -z "$rounds" ] && rounds=4
+		gap="$(uci -q get pon-healer.main.pon_wait_gap 2>/dev/null)"; [ -z "$gap" ] && gap=20
+		ms="$(uci -q get pon-healer.main.mac_err_storm 2>/dev/null)"; [ -z "$ms" ] && ms=30
+		lmk="$(uci -q get pon-healer.main.log_max_kb 2>/dev/null)"; [ -z "$lmk" ] && lmk=512
+		lkl="$(uci -q get pon-healer.main.log_keep_lines 2>/dev/null)"; [ -z "$lkl" ] && lkl=2000
+		local pt
+		pt="$(uci -q get pon-healer.main.ping_targets 2>/dev/null)"
+		[ -z "$pt" ] && pt="223.5.5.5 119.29.29.29 180.76.76.76"
+
+		printf '{"interval":"%s","fail_threshold":"%s","auto_recovery":"%s","auto_reboot":"%s","pon_backoff":"%s","reboot_backoff":"%s","pon_wait_rounds":"%s","pon_wait_gap":"%s","mac_err_storm":"%s","log_max_kb":"%s","log_keep_lines":"%s","ping_targets":"%s"}' \
+			"$(json_escape "$iv")" "$(json_escape "$th")" \
+			"$(json_escape "$ar")" "$(json_escape "$re")" \
+			"$(json_escape "$ponb")" "$(json_escape "$rebb")" \
+			"$(json_escape "$rounds")" "$(json_escape "$gap")" "$(json_escape "$ms")" \
+			"$(json_escape "$lmk")" "$(json_escape "$lkl")" "$(json_escape "$pt")"
+	}
+
+# ---------- 故障现场包 ----------
+BUNDLE_DIR=/root/pon-healer-bundles
+# 网页下载用临时文件（ACL 已允许读 /tmp/pon-debug.tar.gz）
+BUNDLE_DL=/tmp/pon-debug.tar.gz
+
+# 列出全部现场包（新的在前）
+# 每项：name/时间/大小
+bundles() {
+	local first=1 f n sz ts dir
+	printf '{"bundles":['
+	for f in $(ls -1dt "$BUNDLE_DIR"/fault-* 2>/dev/null); do
+		[ -e "$f" ] || continue
+		n="$(basename "$f")"
+		sz="$(du -sk "$f" 2>/dev/null | awk '{print $1*1024}')"
+		[ -z "$sz" ] && sz=0
+		# 从名字里解出时间：fault-YYYYmmdd-HHMMSS
+		ts="$(printf '%s' "$n" | sed -n 's/^fault-\([0-9]\{8\}\)-\([0-9]\{6\}\).*/\1 \2/p')"
+		if [ -n "$ts" ]; then
+			set -- $ts
+			ts="$1 $2"
+			ts="$(printf '%s' "$1" | sed 's/^\(....\)\(..\)\(..\)$/\1-\2-\3/') $(printf '%s' "$2" | sed 's/^\(..\)\(..\)\(..\)$/\1:\2:\3/')"
+		else
+			ts="未知"
+		fi
+		[ "$first" = "1" ] || printf ','
+		first=0
+		printf '{"name":"%s","time":"%s","size_kb":%s}' \
+			"$(json_escape "$n")" "$(json_escape "$ts")" "$((sz / 1024))"
+	done
+	printf ']}'
+}
+
+# 手动采集一份现场快照（界面"立即采集一份"用）
+# 直接复用守护脚本里的 bundle_snapshot，保证和自动包内容、注释完全一致
+bundle_snapshot_now() {
+	local out name
+
+	# 直接调守护脚本自己的命令行入口，不再用 sed 抠函数体
+	# （按 "/^func()/,/^}/" 抽会把 "} > 文件" 的行首花括号当结尾，截断函数）
+	out="$(timeout 120 /usr/bin/pon-healer bundle-snapshot "界面手动采集" 2>/dev/null)"
+	name="$(printf '%s' "$out" | tail -1)"
+
+	if [ -z "$name" ] || [ ! -e "$BUNDLE_DIR/$name" ]; then
+		printf '{"ok":0,"error":"采集失败"}'
+		return 1
+	fi
+
+	printf '{"ok":1,"name":"%s"}' "$(json_escape "$name")"
+}
+
+# 把指定现场包准备成可下载的 tar.gz，返回下载地址
+# 参数：包名（防止路径穿越，只允许 fault- 开头且不含 /）
+bundle_prepare() {
+	local name="$1" src
+	case "$name" in
+		fault-*);;
+		*) printf '{"ok":0,"error":"非法包名"}'; return 1;;
+	esac
+	case "$name" in
+		*/*|*..*) printf '{"ok":0,"error":"非法包名"}'; return 1;;
+	esac
+	src="$BUNDLE_DIR/$name"
+	[ -e "$src" ] || { printf '{"ok":0,"error":"包不存在"}'; return 1; }
+
+	rm -f "$BUNDLE_DL"
+	if [ -d "$src" ]; then
+		( cd "$BUNDLE_DIR" && tar -czf "$BUNDLE_DL" "$name" 2>/dev/null )
+	elif [ -f "$src" ]; then
+		# 已经是 .tar.gz（目录已压过），直接复制
+		cp -f "$src" "$BUNDLE_DL" 2>/dev/null
+	else
+		printf '{"ok":0,"error":"类型不支持"}'; return 1
+	fi
+	[ -s "$BUNDLE_DL" ] || { printf '{"ok":0,"error":"打包失败"}'; return 1; }
+
+	printf '{"ok":1,"url":"/tmp/pon-debug.tar.gz","size_kb":%s}' \
+		"$(( $(wc -c < "$BUNDLE_DL" 2>/dev/null || echo 0) / 1024 ))"
+}
+
+# 删除指定现场包
+bundle_delete() {
+	local name="$1"
+	case "$name" in
+		fault-*);;
+		*) printf '{"ok":0,"error":"非法包名"}'; return 1;;
+	esac
+	case "$name" in
+		*/*|*..*) printf '{"ok":0,"error":"非法包名"}'; return 1;;
+	esac
+	rm -rf "$BUNDLE_DIR/$name" 2>/dev/null
+	rm -f "$BUNDLE_DL" 2>/dev/null
+	printf '{"ok":1}'
+}
+
+# ---------- 手工恢复动作（界面按钮用） ----------
+# 两个动作语义必须分开，别混：
+#   action_pon_restart = 只重启 PON 线路（等价守护第一步），不断整机、不掉 Tailscale，
+#                        PPPoE 会自动重拨，几秒钟的事。
+#   action_reboot      = 整机重启，会断网几十秒、Tailscale 掉线，属破坏性操作，
+#                        界面必须二次确认。
+#
+# 两个都用 setsid 派发到后台再带延迟执行：
+#   光猫 busybox 没有 nohup；直接在前台 reboot 会先把 uhttpd/rpcd 打死，
+#   前端根本收不到"已执行"的回复，用户以为按钮没反应。
+action_pon_restart() {
+	# 先抓一份现场包：PON 重启会清掉驱动寄存器计数，
+	# 手动重启前不抓就永远丢了故障现场。
+	local bundle
+	bundle="$(timeout 60 /usr/bin/pon-healer bundle-snapshot "界面手动重启 PON 前自动采集" 2>/dev/null \
+		| tail -1)"
+
+	# 记一条事件日志（只在用户主动动手时写，不影响正常零噪音策略）
+	[ -d "$LOG_DIR" ] || mkdir -p "$LOG_DIR" 2>/dev/null
+	{
+		echo "$(date '+%Y-%m-%d %H:%M:%S') 界面手动触发：PON 线路重启${bundle:+（重启前已存现场包 $bundle）}"
+	} >> "$EVENTS_LOG" 2>/dev/null
+
+	# setsid + 后台 + 延迟 2 秒：先让前端拿到返回，再动线路
+	setsid sh -c 'sleep 2; /usr/libexec/airoha-pon-debug restart >/dev/null 2>&1' \
+		>/dev/null 2>&1 &
+
+	printf '{"ok":1,"bundle":"%s"}' "$(json_escape "$bundle")"
+}
+
+action_reboot() {
+	local delay="${1:-3}"
+
+	# 只接受 1~60 秒，防被传成负数或离谱值
+	case "$delay" in
+		''|*[!0-9]*) delay=3 ;;
+	esac
+	[ "$delay" -lt 1 ] && delay=1
+	[ "$delay" -gt 60 ] && delay=60
+
+	[ -d "$LOG_DIR" ] || mkdir -p "$LOG_DIR" 2>/dev/null
+	{
+		echo "$(date '+%Y-%m-%d %H:%M:%S') 界面手动触发：整机重启（${delay} 秒后执行）"
+	} >> "$EVENTS_LOG" 2>/dev/null
+
+	# 必须在响应发出之后才重启，否则前端只会看到连接被掐断
+	setsid sh -c "sleep $delay; sync; reboot" >/dev/null 2>&1 &
+
+	printf '{"ok":1,"delay":%s}' "$delay"
+}
+
+case "$1" in
+	status) status ;;
+	logs) shift; logs "$@" ;;
+	logs_clear) shift; logs_clear "$@" ;;
+	stats) stats ;;
+	params) params ;;
+	notify_get) notify_get ;;
+	notify_set) shift; notify_set "$@" ;;
+	bundles) bundles ;;
+	bundle_snapshot) bundle_snapshot_now ;;
+	bundle_prepare) shift; bundle_prepare "$@" ;;
+	bundle_delete) shift; bundle_delete "$@" ;;
+	action_pon_restart) action_pon_restart ;;
+	action_reboot) shift; action_reboot "$@" ;;
+	*) echo '{"error":"unknown method"}'; exit 1 ;;
+esac
