@@ -11,7 +11,7 @@
    whatever their heights, and a short tile never stretches a tall
    neighbour. */
 
-var TILES = [ 'hero', 'chart', 'radios', 'clients', 'sys', 'talk', 'ssids', 'wg', 'ports' ];
+var TILES = [ 'hero', 'chart', 'radios', 'clients', 'sys', 'talk', 'ssids', 'wg', 'ports', 'upnp' ];
 
 /* tiles that only exist with Wi-Fi (Clients lists wired hosts too, and
    Top talkers ranks those with a port to themselves) */
@@ -32,12 +32,19 @@ var TUNNEL = { wg: true };
    it */
 var PORTS = { ports: true };
 
+/* the tile that only exists where LuCI's UPnP app is installed and the
+   login may read its status (the view's askUpnp), with Wi-Fi or
+   without. Like a tunnel, it makes no layouts of its own: the same
+   keys, and a layout that does not mention the tile gets it where the
+   default has it */
+var UPNP = { upnp: true };
+
 /* Provider tiles (#129): tiles another package fills with data (the
    view's askTiles). Each goes by 'x' and its provider's id, a-z: a layout
    keeps the theme's form for an id ([a-z]{1,8}), and no tile of this
    package starts with x. At most EXTRA_MAX of them, the first by id, so
-   that a stored layout with every tile of its own (nine) stays within
-   the twelve the theme keeps. Like a tunnel, they make no layouts of
+   that a stored layout with every tile of its own (ten) stays within
+   the thirteen the theme keeps. Like a tunnel, they make no layouts of
    their own: a layout that does not mention one gets it where the
    default has it, one column wide at the end of the right-hand column */
 var EXTRA = /^x[a-z]{1,7}$/;
@@ -55,21 +62,22 @@ var MIN = {
 /* tiles whose content grows to fill a taller slot */
 var FLEX = { chart: true, radios: true };
 
-/* how far a tile stretches to line up with the tile below it */
+/* how far a column's last tile stretches to end level with the page */
 var SNAP = 48;
 
 /* [ id, column, width ]; the WireGuard tile last: under Clients on a
-   wide screen, beside the right-hand column; then the Ports tile, as
-   wide as Clients there, the full width anywhere else: its cells wrap */
+   wide screen, beside the right-hand column; the UPnP tile under it,
+   as wide (beside it on a mid screen); then the Ports tile, as wide as
+   Clients there, the full width anywhere else: its cells wrap */
 var DEFAULTS = {
-	wide: [ [ 'hero', 0, 4 ], [ 'chart', 0, 2 ], [ 'radios', 2, 2 ], [ 'clients', 0, 3 ], [ 'sys', 3, 1 ], [ 'talk', 3, 1 ], [ 'ssids', 3, 1 ], [ 'wg', 0, 2 ], [ 'ports', 0, 3 ] ],
-	mid: [ [ 'hero', 0, 2 ], [ 'radios', 0, 2 ], [ 'clients', 0, 2 ], [ 'chart', 0, 2 ], [ 'sys', 0, 1 ], [ 'talk', 1, 1 ], [ 'ssids', 1, 1 ], [ 'wg', 0, 1 ], [ 'ports', 0, 2 ] ],
-	narrow: [ [ 'clients', 0, 1 ], [ 'talk', 0, 1 ], [ 'radios', 0, 1 ], [ 'hero', 0, 1 ], [ 'ssids', 0, 1 ], [ 'chart', 0, 1 ], [ 'sys', 0, 1 ], [ 'wg', 0, 1 ], [ 'ports', 0, 1 ] ]
+	wide: [ [ 'hero', 0, 4 ], [ 'chart', 0, 2 ], [ 'radios', 2, 2 ], [ 'clients', 0, 3 ], [ 'sys', 3, 1 ], [ 'talk', 3, 1 ], [ 'ssids', 3, 1 ], [ 'wg', 0, 2 ], [ 'upnp', 0, 2 ], [ 'ports', 0, 3 ] ],
+	mid: [ [ 'hero', 0, 2 ], [ 'radios', 0, 2 ], [ 'clients', 0, 2 ], [ 'chart', 0, 2 ], [ 'sys', 0, 1 ], [ 'talk', 1, 1 ], [ 'ssids', 1, 1 ], [ 'wg', 0, 1 ], [ 'upnp', 1, 1 ], [ 'ports', 0, 2 ] ],
+	narrow: [ [ 'clients', 0, 1 ], [ 'talk', 0, 1 ], [ 'radios', 0, 1 ], [ 'hero', 0, 1 ], [ 'ssids', 0, 1 ], [ 'chart', 0, 1 ], [ 'sys', 0, 1 ], [ 'wg', 0, 1 ], [ 'upnp', 0, 1 ], [ 'ports', 0, 1 ] ]
 };
 var DEFAULTS_WIRED = {
-	wide: [ [ 'hero', 0, 4 ], [ 'chart', 0, 3 ], [ 'sys', 3, 1 ], [ 'clients', 0, 3 ], [ 'talk', 3, 1 ], [ 'wg', 0, 2 ], [ 'ports', 0, 4 ] ],
-	mid: [ [ 'hero', 0, 2 ], [ 'chart', 0, 2 ], [ 'clients', 0, 2 ], [ 'talk', 0, 1 ], [ 'sys', 1, 1 ], [ 'wg', 0, 2 ], [ 'ports', 0, 2 ] ],
-	narrow: [ [ 'hero', 0, 1 ], [ 'clients', 0, 1 ], [ 'talk', 0, 1 ], [ 'chart', 0, 1 ], [ 'sys', 0, 1 ], [ 'wg', 0, 1 ], [ 'ports', 0, 1 ] ]
+	wide: [ [ 'hero', 0, 4 ], [ 'chart', 0, 3 ], [ 'sys', 3, 1 ], [ 'clients', 0, 3 ], [ 'talk', 3, 1 ], [ 'wg', 0, 2 ], [ 'upnp', 0, 2 ], [ 'ports', 0, 4 ] ],
+	mid: [ [ 'hero', 0, 2 ], [ 'chart', 0, 2 ], [ 'clients', 0, 2 ], [ 'talk', 0, 1 ], [ 'sys', 1, 1 ], [ 'wg', 0, 2 ], [ 'upnp', 0, 2 ], [ 'ports', 0, 2 ] ],
+	narrow: [ [ 'hero', 0, 1 ], [ 'clients', 0, 1 ], [ 'talk', 0, 1 ], [ 'chart', 0, 1 ], [ 'sys', 0, 1 ], [ 'wg', 0, 1 ], [ 'upnp', 0, 1 ], [ 'ports', 0, 1 ] ]
 };
 
 function own(o, k) { return o != null && Object.prototype.hasOwnProperty.call(o, k); }
@@ -105,10 +113,11 @@ return baseclass.extend({
 
 	/* wg: a WireGuard tunnel exists (the view says: one seen this session);
 	   ports: the device has two Ethernet ports or more (seen likewise);
-	   extra: the provider tiles this page has */
-	available: function(id, wired, wg, ports, extra) {
+	   extra: the provider tiles this page has; upnp: LuCI's UPnP status
+	   answered this login (likewise) */
+	available: function(id, wired, wg, ports, extra, upnp) {
 		if (EXTRA.test(id)) return extras(extra).indexOf(id) >= 0;
-		return TILES.indexOf(id) >= 0 && !(wired && WIFI[id]) && !(TUNNEL[id] && !wg) && !(PORTS[id] && !ports);
+		return TILES.indexOf(id) >= 0 && !(wired && WIFI[id]) && !(TUNNEL[id] && !wg) && !(PORTS[id] && !ports) && !(UPNP[id] && !upnp);
 	},
 
 	minW: function(id, tier) {
@@ -124,10 +133,10 @@ return baseclass.extend({
 		return { id: e.id, c: c, w: w, hide: e.hide === true };
 	},
 
-	defaults: function(tier, wired, wg, ports, extra) {
+	defaults: function(tier, wired, wg, ports, extra, upnp) {
 		var src = own(DEFAULTS, tier) ? (wired ? DEFAULTS_WIRED : DEFAULTS)[tier] : DEFAULTS.narrow;
 		var self = this, at = own(EXTRA_AT, tier) ? EXTRA_AT[tier] : 0;
-		return src.filter(function(d) { return self.available(d[0], wired, wg, ports); })
+		return src.filter(function(d) { return self.available(d[0], wired, wg, ports, null, upnp); })
 			.concat(extras(extra).map(function(id) { return [ id, at, 1 ]; }))
 			.map(function(d) { return self.fit({ id: d[0], c: d[1], w: d[2] }, tier); });
 	},
@@ -135,12 +144,12 @@ return baseclass.extend({
 	/* a stored layout made safe: known tiles only, each once, sizes in
 	   range, tiles it does not mention added after the tile that
 	   precedes them by default */
-	normalize: function(saved, tier, wired, wg, ports, extra) {
+	normalize: function(saved, tier, wired, wg, ports, extra, upnp) {
 		var self = this, seen = Object.create(null), out = [];
-		var def = this.defaults(tier, wired, wg, ports, extra);
+		var def = this.defaults(tier, wired, wg, ports, extra, upnp);
 		if (!Array.isArray(saved)) return def;
 		saved.slice(0, 32).forEach(function(e) {
-			if (!e || typeof e !== 'object' || typeof e.id !== 'string' || seen[e.id] || !self.available(e.id, wired, wg, ports, extra)) return;
+			if (!e || typeof e !== 'object' || typeof e.id !== 'string' || seen[e.id] || !self.available(e.id, wired, wg, ports, extra, upnp)) return;
 			seen[e.id] = true;
 			out.push(self.fit(e, tier));
 		});
@@ -294,19 +303,24 @@ return baseclass.extend({
 
 	/* where shown tiles go. items: [{ id, c, w, h }] in order, h measured;
 	   returns { rects: { id: { c, w, top, h } }, height }. A tile that
-	   ends a little above the next one in its columns stretches to meet
-	   it (any amount for FLEX tiles), so neighbours line up. */
+	   ends above the next one stretches to meet it when that one spans
+	   all its columns, so a short column leaves no hole over a wide tile
+	   (#173). Partly under the next one, or at the end of the page, only
+	   a little (any amount for FLEX tiles): stretching moves what comes
+	   later in its other columns, and at the end a short column just
+	   ends. */
 	pack: function(items, cols, gap) {
 		var bottoms = [], last = [], rects = Object.create(null), c, i;
 		for (c = 0; c < cols; c++) { bottoms.push(0); last.push(null); }
 
-		/* only a tile with nothing under it in any of its columns, or it
-		   would grow over that tile */
-		function stretch(col, top) {
+		/* the next tile is w columns from column `at` (none at the page's
+		   end). Only a tile with nothing under it in any of its columns
+		   grows, or it would grow over that tile */
+		function stretch(col, top, at, w) {
 			var id = last[col], r = id && rects[id];
 			if (!r) return;
 			var g = top - bottoms[col];
-			if (g <= 0 || !(FLEX[id] || g <= SNAP)) return;
+			if (g <= 0 || !(FLEX[id] || g <= SNAP || (r.c >= at && r.c + r.w <= at + w))) return;
 			for (var j = r.c; j < r.c + r.w; j++) if (last[j] !== id) return;
 			r.h += g;
 			for (var k = r.c; k < r.c + r.w; k++)
@@ -316,13 +330,13 @@ return baseclass.extend({
 		items.forEach(function(it) {
 			var w = Math.max(1, Math.min(cols, it.w | 0)), at = Math.max(0, Math.min(cols - w, it.c | 0)), top = 0;
 			for (i = at; i < at + w; i++) top = Math.max(top, bottoms[i]);
-			for (i = at; i < at + w; i++) stretch(i, top);
+			for (i = at; i < at + w; i++) stretch(i, top, at, w);
 			rects[it.id] = { c: at, w: w, top: top, h: Math.max(0, +it.h || 0) };
 			for (i = at; i < at + w; i++) { bottoms[i] = top + rects[it.id].h + gap; last[i] = it.id; }
 		});
 
 		var end = Math.max.apply(null, bottoms);
-		for (c = 0; c < cols; c++) stretch(c, end);
+		for (c = 0; c < cols; c++) stretch(c, end, 0, 0);
 		end = Math.max.apply(null, bottoms);
 		return { rects: rects, height: Math.max(0, end - gap) };
 	}

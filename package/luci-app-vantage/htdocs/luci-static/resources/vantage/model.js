@@ -31,7 +31,7 @@ var MAX_LINES = 4;
 
 /* the paired access points (vantage.collector report), cut to the
    collector's own caps: the page never trusts a reply to be smaller */
-var MAX_APS = 16, MAX_AP_SSIDS = 16, MAX_AP_STATIONS = 256, MAX_REMOTE_STATIONS = 1024, MAX_AP_WIRED = 128;
+var MAX_APS = 16, MAX_AP_SSIDS = 16, MAX_AP_STATIONS = 256, MAX_REMOTE_STATIONS = 1024, MAX_AP_WIRED = 128, MAX_AP_OWN = 64;
 var AP_ID = /^[0-9a-f]{16}$/;
 /* luci.vantage.pair's rule for the name given at pairing */
 var AP_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
@@ -66,10 +66,19 @@ var WG_CIDR = /^[0-9A-Fa-f.:]{2,45}[/]\d{1,3}$/;
    now, past it nothing has passed since */
 var WG_RECENT_S = 180;
 
+/* UPnP IGD and PCP/NAT-PMP port maps (luci.upnp get_status, LuCI's
+   own), cut to what a tile can hold: the page never trusts a reply to
+   be smaller. A protocol as the plugin writes it, upper case */
+var MAX_UPNP_MAPS = 256;
+var UPNP_PROTO = /^[A-Z]{2,8}$/;
+
 /* Provider tiles (#129): what another package's provider may hand the
    dashboard (model.tile), version 1 of the contract. Caps and forms the
    page holds every answer to, whatever the provider did */
 var TILE_V = 1, MAX_TILE_ITEMS = 8;
+/* a list item (#188): one a tile, its rows of 1-3 texts, 8 shown; a
+   total it claims is believed up to TILE_TOTAL_MAX */
+var MAX_TILE_ROWS = 8, TILE_ROW_TEXTS = 3, TILE_TOTAL_MAX = 1e6;
 var TILE_LEVELS = [ 'ok', 'warn', 'err', 'off' ];
 var TILE_UNITS = [ '', '%', 'ms', 's', 'dBm', 'dB', 'MHz', 'B', 'bit/s' ];
 /* the dashboard's own icons a provider may name; any other is the first */
@@ -86,11 +95,15 @@ var TILE_NUM_MAX = 1e15;
    alone do not count */
 var TILE_VISIBLE = /[^\p{Z}\p{C}\p{M}\u2800]/u;
 
+/* the interfaces of the networks' VLANs asked for their stations at most (wifiVlans) */
+var MAX_VLAN_IFS = 32;
 /* the Ethernet ports the Ports tile lists at most: a 48-port switch with
    its uplinks fits */
 var MAX_PORTS = 64;
 /* a VLAN on a device, as netifd names one: eth1.10 */
 var VLAN_DEV = /^(.+)\.\d{1,4}$/;
+/* the device under a VLAN (eth1 under eth1.10), or the name itself */
+function under(n) { for (var m = VLAN_DEV.exec(n); m; m = VLAN_DEV.exec(n)) n = m[1]; return n; }
 
 /* netifd protocols, and kernel device types, of tunnels that ride over
    another line: a full-tunnel VPN is not a second way out. PPTP and L2TP
@@ -474,17 +487,34 @@ return baseclass.extend({
 	   none: the answer says there is nothing to ask for (no DSA port, no
 	   ethtool, or every port read with names the plugin does not know:
 	   one driver, which says the same at every call). 'busy' (another
-	   call was reading) is null too: no answer this time, never none */
+	   call was reading) is null too: no answer this time, never none.
+	   swports: the same for the ports of a swconfig switch (#166), which
+	   are no devices: { switch: { number: { rx, tx, at } } }, by the
+	   switch's name and the port's number as swconfig has it */
 	switchCounters: function(reply) {
-		var r = obj(reply), ports = obj(r.ports), counters = Object.create(null), read = 0, unknown = 0;
+		var r = obj(reply), ports = obj(r.ports), switches = obj(r.switches), counters = Object.create(null), swports = Object.create(null), read = 0, unknown = 0, left = MAX_SWITCH_PORTS;
 		if (r.v !== 1 || SWITCH_STATES.indexOf(r.state) < 0) return null;
+		function counted(p) {
+			p = obj(p);
+			if (p.error === 'unknown' || p.error === 'failed') { read++; if (p.error === 'unknown') unknown++; return null; }
+			if (!(finite(p.rx_bytes) && finite(p.tx_bytes) && p.rx_bytes >= 0 && p.tx_bytes >= 0 && finite(p.at) && p.at >= 0)) return null;
+			read++;
+			return { rx: p.rx_bytes, tx: p.tx_bytes, at: p.at };
+		}
 		Object.keys(ports).slice(0, MAX_SWITCH_PORTS).forEach(function(n) {
-			var p = obj(ports[n]);
-			if (!AP_IFNAME.test(n)) return;
-			if (p.error === 'unknown' || p.error === 'failed') { read++; if (p.error === 'unknown') unknown++; return; }
-			if (finite(p.rx_bytes) && finite(p.tx_bytes) && p.rx_bytes >= 0 && p.tx_bytes >= 0 && finite(p.at) && p.at >= 0) { read++; counters[n] = { rx: p.rx_bytes, tx: p.tx_bytes, at: p.at }; }
+			var c = AP_IFNAME.test(n) ? counted(ports[n]) : null;
+			if (c) counters[n] = c;
 		});
-		return { state: r.state, counters: counters, none: r.state !== 'ok' || (read > 0 && unknown === read) };
+		Object.keys(switches).slice(0, MAX_SWITCH_PORTS).forEach(function(sw) {
+			var nums = Object.create(null), any = false;
+			if (!AP_IFNAME.test(sw)) return;
+			Object.keys(obj(switches[sw])).forEach(function(num) {
+				var c = /^(?:0|[1-9][0-9]?)$/.test(num) && +num < 64 && left-- > 0 ? counted(switches[sw][num]) : null;
+				if (c) { nums[+num] = c; any = true; }
+			});
+			if (any) swports[sw] = nums;
+		});
+		return { state: r.state, counters: counters, swports: swports, none: r.state !== 'ok' || (read > 0 && unknown === read) };
 	},
 
 	/* ------------------------------------------------------------ uplink */
@@ -504,8 +534,10 @@ return baseclass.extend({
 	/* The switch ports behind a port that is a VLAN on a swconfig switch
 	   (eth1.1): `map` is luci.vantage wired's switches, `states` LuCI's
 	   getSwconfigPortState replies by switch name. { name, vlan, ports:
-	   [ { num, label, link, speed } ], up } or null; link and speed stay
-	   null while the switch has not answered. */
+	   [ { num, label, link, speed, alone } ], up } or null; link and speed
+	   stay null while the switch has not answered; alone: the port is in
+	   this one VLAN of its switch (the plugin's vlans: 1), so what it
+	   carries is this VLAN's and nothing else. */
 	switchOf: function(map, states, port) {
 		var sw = typeof port === 'string' && own(map, port) ? obj(map[port]) : null;
 		if (!sw || typeof sw.name !== 'string' || !/^[A-Za-z0-9_.-]{1,32}$/.test(sw.name) || !finite(sw.vlan)) return null;
@@ -518,6 +550,7 @@ return baseclass.extend({
 			if (link) up++;
 			return {
 				num: p.num,
+				alone: p.vlans === 1,
 				/* "LAN 2" where board.json numbers the ports by role, else
 				   swconfig's own number: four "LAN" would tell them apart */
 				label: role && finite(p.index) ? role + ' ' + p.index : _('Port %d').format(p.num),
@@ -655,6 +688,66 @@ return baseclass.extend({
 			stats: counted && counted.statistics ? counted.statistics : null,
 			ownStats: d && d.statistics ? d.statistics : null
 		};
+	},
+
+	/* The VLAN devices on the device a line is counted on that carry
+	   another network of this device: eth0.3 for a LAN, on the eth0 an
+	   untagged WAN is on (a switch's CPU port, or one port for
+	   everything). The kernel counts their traffic on that device too,
+	   so the line read download plus upload in both directions (#166);
+	   lineRate takes them off. Only a VLAN with an interface of its own
+	   up on it (a protocol, not unmanaged), itself or through its
+	   bridge. Never for a line on a bridge, counted on the bridge or on
+	   its port: what an access point's trunk carries for another of its
+	   networks is bridged on, whatever protocol that network has here,
+	   and counted once. With software flow offloading the kernel counts
+	   on a VLAN's device only what goes out on it: the upload is right
+	   then, the download still has the upload in it. -> [ device ] */
+	lineVlans: function(line, devs, ifaces) {
+		var on = line && line.statsDev, routed = Object.create(null);
+		devs = obj(devs);
+		if (typeof on !== 'string' || line.dev !== line.l3dev || obj(devs[on]).type === 'bridge' || obj(devs[on]).devtype === 'bridge') return [];
+		upIfaces(ifaces).forEach(function(i) {
+			if (!i.proto || i.proto === 'none') return;
+			[ i.device, i.l3_device ].forEach(function(n) {
+				if (typeof n !== 'string' || !devs[n]) return;
+				routed[n] = true;
+				arr(devs[n]['bridge-members']).forEach(function(m) { routed[m] = true; });
+			});
+		});
+		return Object.keys(devs).filter(function(n) {
+			var d = obj(devs[n]), m = VLAN_DEV.exec(n);
+			return routed[n] === true && n !== line.dev && n !== line.l3dev && !!d.statistics && (d.devtype === 'vlan' || d.type === 'VLAN') &&
+				(typeof d.parent === 'string' ? d.parent : m && m[1]) === on;
+		});
+	},
+
+	/* The one port of a swconfig switch a line is (#166): the WAN port,
+	   whose VLAN reaches this device as the line's device, tagged
+	   (eth0.2) or untagged on the CPU's (eth0). Where that VLAN has this
+	   one port and the port is in no other VLAN (alone: an IPTV VLAN on
+	   the same port would be counted with it), its chip counts the line
+	   and nothing else, which the kernel's counters of that device do
+	   not: an untagged one carries the other VLANs too, and with flow
+	   offloading the kernel sees only part of either. -> { sw, num, key }
+	   (key: the name its counters go by among the devices'), or null:
+	   which port is the line, or what else the port carries, is not
+	   known then */
+	lineChip: function(line, switches) {
+		var sw = null, self = this;
+		[ line && line.dev, line && line.statsDev ].some(function(n) { return !!(sw = self.switchOf(switches, null, n)); });
+		var p = sw && sw.ports.length === 1 ? sw.ports[0] : null;
+		return p && p.alone ? { sw: sw.name, num: p.num, key: sw.name + ':' + p.num } : null;
+	},
+
+	/* a line's rate from the devices' (rates): its device's, less the
+	   VLANs lineVlans found on it; none while one of them has none */
+	lineRate: function(line, rates) {
+		var r = line && rates ? rates[line.statsDev] : null, minus = line ? arr(line.minus) : [];
+		if (!r || !minus.length) return r || null;
+		var rx = r.rx, tx = r.tx;
+		if (minus.some(function(n) { var v = rates[n]; if (!v) return true; rx -= v.rx; tx -= v.tx; return false; })) return null;
+		return { rx: Math.max(0, rx), tx: Math.max(0, tx) };
 	},
 
 	/* A router's line to the internet whose address is not its own on
@@ -815,11 +908,13 @@ return baseclass.extend({
 	/* vantage.collector report -> the paired access points, checked again
 	   here (types, ranges, MACs, caps), whatever the collector did:
 	   [ { id, name, addr, state, error, age, info: { name, model, uptime }
-	   or null, mac, nodes: [ { id, ifname, ssid, bssid, freq, channel,
-	   band, clients } ], sta: [ { mac, node, signal, rxRate, txRate, rx,
-	   tx, connected } ], hosts: [ { mac, port, speed, rx, tx } ], clients,
-	   wired, rate } ]. `name` and `mac` are the pairing's; what the access
-	   point calls itself is in info. Only one in state ok has nodes,
+	   or null, mac, macs: [ mac ], nodes: [ { id, ifname, ssid, bssid,
+	   freq, channel, band, clients } ], sta: [ { mac, node, signal,
+	   rxRate, txRate, rx, tx, connected } ], hosts: [ { mac, port, speed,
+	   rx, tx } ], clients, wired, rate } ]. `name` and `mac` are the
+	   pairing's; what the access point calls itself is in info, and
+	   macs are the addresses it says are its own (#167). Only one in
+	   state ok has macs, nodes,
 	   stations (sta) and hosts: what it reports, which build() gives or
 	   refuses it, counting what it gave in clients, wired and rate (0 and
 	   null here); build() adds parent ({ id, name, port } of the access
@@ -868,10 +963,11 @@ return baseclass.extend({
 					uptime: finite(rep.uptime) && rep.uptime >= 0 ? rep.uptime : null
 				} : null,
 				mac: rep ? unicast(rep.mac) : null,
-				nodes: [], sta: [], hosts: [], clients: 0, wired: 0, rate: null
+				macs: [], nodes: [], sta: [], hosts: [], clients: 0, wired: 0, rate: null
 			};
 			if (state === 'ok') {
 				var nodeOf = Object.create(null), seen = Object.create(null);
+				arr(rep.macs).slice(0, MAX_AP_OWN).forEach(function(v) { var o = unicast(v); if (o && a.macs.indexOf(o) < 0) a.macs.push(o); });
 				arr(rep.ssids).slice(0, MAX_AP_SSIDS).forEach(function(s) {
 					s = obj(s);
 					if (typeof s.ifname !== 'string' || !AP_IFNAME.test(s.ifname) || nodeOf[s.ifname]) return;
@@ -987,6 +1083,51 @@ return baseclass.extend({
 		return out;
 	},
 
+	/* ------------------------------------------------------------- UPnP */
+
+	/* luci.upnp get_status ({ rules: [ { num, proto, extport, intaddr,
+	   intport, descr, expires, host_hint } ] }, as luci-app-upnp's plugin
+	   reads miniupnpd's maps from nft (or iptables) and their lease
+	   file: descr is the client's own text, '' without a lease; expires
+	   the seconds from the answer to the lease's end, which for a map
+	   without one (its end 0) is below zero; host_hint the name the
+	   host hints give the address; null where none does) -> the maps,
+	   checked here whatever the plugin did, the first MAX_UPNP_MAPS
+	   looked at: { maps: [ { proto, extport, addr, intport, descr, hint,
+	   expires } ] by external port, then protocol, an external port and
+	   protocol once; more: true where the reply had more rules than
+	   were looked at }. expires null where the reply gives no end (none,
+	   or a plugin without the field). No reply in that form (no rules
+	   list), or rules of which none can be read: null, which is not "no
+	   maps". The plugin lists the IPv4 maps only (its nat chain): IPv6
+	   pinholes are in no reply */
+	upnp: function(reply) {
+		var self = this, out = [], seen = Object.create(null);
+		if (!reply || typeof reply !== 'object' || Array.isArray(reply) || !Array.isArray(reply.rules)) return null;
+		function port(v) {
+			if (typeof v === 'string' && /^\d{1,5}$/.test(v)) v = +v;
+			return finite(v) && v % 1 === 0 && v > 0 && v <= 65535 ? v : null;
+		}
+		reply.rules.slice(0, MAX_UPNP_MAPS).forEach(function(r) {
+			r = obj(r);
+			var proto = typeof r.proto === 'string' ? r.proto.toUpperCase() : '', ext = port(r.extport), to = port(r.intport);
+			var addr = typeof r.intaddr === 'string' && self.parseIPv4(r.intaddr) ? r.intaddr : null;
+			if (!UPNP_PROTO.test(proto) || !ext || !to || !addr || seen[proto + ' ' + ext]) return;
+			seen[proto + ' ' + ext] = true;
+			out.push({
+				proto: proto, extport: ext, addr: addr, intport: to,
+				descr: fmt.safeText(typeof r.descr === 'string' ? r.descr.trim() : '', 64),
+				hint: names.cleanHostname(r.host_hint),
+				expires: finite(r.expires) && r.expires > 0 && r.expires <= 0xffffffff ? Math.floor(r.expires) : null
+			});
+		});
+		if (reply.rules.length && !out.length) return null;
+		return {
+			maps: out.sort(function(a, b) { return a.extport - b.extport || (a.proto < b.proto ? -1 : a.proto > b.proto ? 1 : 0); }),
+			more: reply.rules.length > MAX_UPNP_MAPS
+		};
+	},
+
 	/* --------------------------------------------------- provider tiles */
 
 	/* A provider's answer (vantage.tile.<id> status, another package's)
@@ -1004,7 +1145,7 @@ return baseclass.extend({
 	     page   a LuCI page by its menu path ('admin/network/dhcp'),
 	            linked where this login's menu has it
 	     items  at most 8 (more are left out), each
-	            { label, value | text, unit?, rate?, max?, level?, trend? }:
+	            { label, value | text | rows, unit?, rate?, max?, level?, trend?, total? }:
 	            label  1-32 characters, looked up as the title is; one
 	                   item a label (a second one is left out)
 	            value  a number the dashboard writes out by its unit:
@@ -1015,6 +1156,15 @@ return baseclass.extend({
 	                   speed unit picked)
 	            max    above 0: a meter, value of max (not with rate)
 	            text   instead of a value: up to 48 characters, as it is
+	            rows   instead of either (#188): a list, one a tile (a
+	                   second is left out), of rows of 1-3 texts of up
+	                   to 48 characters, as they are: the first 8 rows
+	                   with a first text, of the first 32 looked at. A
+	                   list without one is left out
+	            total  with rows: how many rows there are in all when it
+	                   sends fewer, a whole number from those it sent up
+	                   to 10^6; else the rows sent count, those past the
+	                   32nd unread
 	            level  'ok', 'warn', 'err' or 'off': the value's colour
 	            trend  true: the page keeps its values and draws them
 	   A key it does not know is left out, so a later version can add
@@ -1023,7 +1173,9 @@ return baseclass.extend({
 	   (fmt.safeText), and one with nothing to see is none (TILE_VISIBLE).
 	   -> { title, icon, state, note, every, page: [ step ] | null, items:
 	   [ { label, value, text, unit, rate, max, level, trend } ] }; value
-	   is null for a text, text null for a value */
+	   is null for a text, text null for a value. A list's item has
+	   value and text null, unit '', no rate, max, level or trend, and
+	   rows: [ [ text ] ] and more: the rows not shown */
 	TILE_ICONS: TILE_ICONS,
 	tile: function(reply) {
 		function str(v, max) {
@@ -1033,17 +1185,39 @@ return baseclass.extend({
 		}
 		function level(v) { return TILE_LEVELS.indexOf(v) >= 0 ? v : null; }
 		function value(v) { return finite(v) && Math.abs(v) < TILE_NUM_MAX ? v : null; }
+		/* a list's rows, each a first text to see and up to two more (one
+		   with nothing to see dropped), and how many it does not show */
+		function list(l, total) {
+			var rows = [], found = 0;
+			l.slice(0, MAX_TILE_ROWS * 4).forEach(function(r) {
+				var first = Array.isArray(r) ? str(r[0], 48) : null;
+				if (!first || ++found > MAX_TILE_ROWS) return;
+				rows.push([ first ].concat(r.slice(1, TILE_ROW_TEXTS).map(function(s) { return str(s, 48); }).filter(Boolean)));
+			});
+			var sent = found + Math.max(0, l.length - MAX_TILE_ROWS * 4);
+			var all = finite(total) && total % 1 === 0 && total >= sent && total <= TILE_TOTAL_MAX ? total : sent;
+			return { rows: rows, more: all - rows.length };
+		}
 		if (!reply || typeof reply !== 'object' || Array.isArray(reply) || reply.v !== TILE_V) return null;
 		var title = str(reply.title, 32);
 		if (!title) return null;
 		var every = finite(reply.every) && reply.every % 1 === 0 && reply.every >= TILE_EVERY_MIN && reply.every <= TILE_EVERY_MAX ? reply.every : null;
 		var page = typeof reply.page === 'string' && TILE_PAGE.test(reply.page) ? reply.page.split('/') : null;
-		var seen = Object.create(null), items = [];
+		var seen = Object.create(null), items = [], listed = false;
 		arr(reply.items).slice(0, MAX_TILE_ITEMS * 4).forEach(function(x) {
 			if (items.length >= MAX_TILE_ITEMS || !x || typeof x !== 'object' || Array.isArray(x)) return;
-			var label = str(x.label, 32), v = value(x.value), t = v == null ? str(x.text, 48) : null;
-			var unit = x.unit == null ? '' : x.unit, rate = x.rate === true;
-			if (!label || seen[label.toLowerCase()] || (v == null && t == null) || TILE_UNITS.indexOf(unit) < 0) return;
+			var label = str(x.label, 32), unit = x.unit == null ? '' : x.unit, rate = x.rate === true;
+			if (!label || seen[label.toLowerCase()] || TILE_UNITS.indexOf(unit) < 0) return;
+			/* a list instead of a value: one a tile, with a row to show, no rate */
+			if (x.rows != null) {
+				var l = listed || rate || !Array.isArray(x.rows) ? null : list(x.rows, x.total);
+				if (!l || !l.rows.length) return;
+				listed = seen[label.toLowerCase()] = true;
+				items.push({ label: label, value: null, text: null, unit: '', rate: false, max: null, level: null, trend: false, rows: l.rows, more: l.more });
+				return;
+			}
+			var v = value(x.value), t = v == null ? str(x.text, 48) : null;
+			if (v == null && t == null) return;
 			/* a counter's rate is of a count or of bytes, and never below zero */
 			if (rate && (v == null || v < 0 || (unit !== '' && unit !== 'B'))) return;
 			seen[label.toLowerCase()] = true;
@@ -1097,7 +1271,6 @@ return baseclass.extend({
 		var conduit = Object.create(null), cpu = Object.create(null), only = Object.create(null);
 		devs = obj(devs);
 		switches = obj(switches);
-		function under(n) { for (var m = VLAN_DEV.exec(n); m; m = VLAN_DEV.exec(n)) n = m[1]; return n; }
 		function count(v) { return finite(v) && v > 0 ? v : 0; }
 		function parts(n) { return String(n).match(/\d+|\D+/g) || []; }
 		/* lan2 before lan10 */
@@ -1165,12 +1338,39 @@ return baseclass.extend({
 		}).slice(0, MAX_PORTS);
 	},
 
+	/* The interfaces hostapd made for the VLANs of an access point
+	   interface, where a password or RADIUS gives a station its VLAN
+	   (#164): luci.vantage wireless names them (vlans), since iwinfo
+	   lists the stations on one under it alone. Checked: names of
+	   devices, none an interface of a radio's own list, each once,
+	   MAX_VLAN_IFS in all. -> { ifname: [ name ] } */
+	wifiVlans: function(wifi) {
+		var out = Object.create(null), taken = Object.create(null), n = 0;
+		wifi = obj(wifi);
+		function each(f) {
+			Object.keys(wifi).sort().forEach(function(rn) {
+				arr(obj(wifi[rn]).interfaces).forEach(function(i) { if (i && typeof i === 'object' && typeof i.ifname === 'string') f(i); });
+			});
+		}
+		each(function(i) { taken[i.ifname] = true; });
+		each(function(i) {
+			arr(i.vlans).forEach(function(v) {
+				if (typeof v !== 'string' || !AP_IFNAME.test(v) || taken[v] || n >= MAX_VLAN_IFS) return;
+				taken[v] = true;
+				n++;
+				(out[i.ifname] || (out[i.ifname] = [])).push(v);
+			});
+		});
+		return out;
+	},
+
 	/* ------------------------------------------------------------ model */
 
 	/* raw: { board, info, ifaces, devs, wifi, iwinfo: { ifname: info },
 	          assoc: { ifname: [ station ] }, hapd: { ifname: { clients } },
 	          hapdStatus: { ifname: status }, hints, aliases, rdns, mdns,
 	          fdb: [ luci.vantage wired host ] (-> wiredHosts),
+	          neigh: [ luci.vantage wired neighbour ] (-> wiredHosts too),
 	          routes: [ luci.vantage routes route ] or null,
 	          collector: vantage.collector report or null,
 	          vendor: fn(mac) -> name|null } */
@@ -1179,7 +1379,7 @@ return baseclass.extend({
 		var self = this, board = obj(raw.board), info = obj(raw.info), devs = obj(raw.devs), hints = obj(raw.hints);
 		var wifiDevs = obj(raw.wifi), iw = obj(raw.iwinfo), assoc = obj(raw.assoc), hapd = obj(raw.hapd), hstat = obj(raw.hapdStatus);
 
-		var radios = [], ssids = [], clients = [], wlNames = [];
+		var radios = [], ssids = [], clients = [], wlNames = [], vlansOf = this.wifiVlans(wifiDevs);
 
 		Object.keys(wifiDevs).sort().forEach(function(rname) {
 			var r = obj(wifiDevs[rname]), cfg = obj(r.config), rIw = obj(r.iwinfo);
@@ -1258,8 +1458,11 @@ return baseclass.extend({
 					networks: arr(ic.network),
 					bssid: fmt.mac(iiw.bssid || stText(st.bssid) || ic.macaddr || ''),
 					up: radio.up && !!ifname && (!devs[ifname] || devs[ifname].up !== false),
+					/* the interfaces of its VLANs (wifiVlans): Wi-Fi ports too */
+					vlans: (ifname && vlansOf[ifname]) || [],
 					clients: 0
 				};
+				ss.vlans.forEach(function(v) { wlNames.push(v); });
 				radio.ssids.push(ss.id);
 				ssids.push(ss);
 			});
@@ -1282,16 +1485,59 @@ return baseclass.extend({
 			arr(ss.networks).forEach(function(n) { arr(netSubnets[n]).forEach(function(s) { if (out.indexOf(s) < 0) out.push(s); }); });
 			return out.length ? out : subnets;
 		}
+		/* a station on the interface of a VLAN is on another network
+		   than its SSID's: any of this device's but a routed line's own
+		   (the provider's subnet), since the bridge that interface is in
+		   is not netifd's to know everywhere */
+		var anySubnets = [], routed = uplink && uplink.dev === uplink.l3dev ? uplink.iface : null;
+		Object.keys(netSubnets).forEach(function(n) {
+			if (n !== 'loopback' && n !== routed) netSubnets[n].forEach(function(s) { if (anySubnets.indexOf(s) < 0) anySubnets.push(s); });
+		});
+		function staSubnets(ss, via) { return via && anySubnets.length ? anySubnets : ssidSubnets(ss); }
+		/* the network a client's address is in (#178), for one whose own
+		   entry names none (a paired access point's, a station on a
+		   VLAN's interface): of the networks that are up, the one with
+		   the longest prefix that holds its first IPv4 address in any,
+		   whatever the dump's order; where two hold it as closely, not
+		   known (null). A guess for the list's groups only (groupNet):
+		   no row, detail or count shows it */
+		var upNets = [];
+		upIfaces(raw.ifaces).forEach(function(i) {
+			arr(i['ipv4-address']).forEach(function(a) {
+				if (a && self.parseIPv4(a.address) && finite(a.mask)) upNets.push({ name: fmt.safeText(i.interface, 32), addr: a.address, mask: a.mask });
+			});
+		});
+		function netOf(ips) {
+			var hit = null;
+			arr(ips).some(function(ip) {
+				var best = -1, on = [];
+				if (self.parseIPv4(ip)) upNets.forEach(function(n) {
+					if (!self.ipv4InSubnet(ip, n.addr, n.mask) || n.mask < best) return;
+					if (n.mask > best) { best = n.mask; on = []; }
+					if (on.indexOf(n.name) < 0) on.push(n.name);
+				});
+				hit = on.length === 1 ? on[0] : null;
+				return on.length > 0;
+			});
+			return hit;
+		}
 
 		function hintOf(mac) { return obj(hints[mac.toUpperCase()] || hints[mac]); }
+		/* a network's stations: its interface's, then those on the
+		   interfaces of its VLANs, each with that interface (via) */
+		function stationsOf(ss) {
+			var out = arr(assoc[ss.ifname]).map(function(s) { return { s: s, via: null }; });
+			ss.vlans.forEach(function(v) { arr(assoc[v]).forEach(function(s) { out.push({ s: s, via: v }); }); });
+			return out;
+		}
 
 		/* mDNS names only where they are unambiguous across all stations */
 		var everyone = [], apSta = Object.create(null);
 		ssids.forEach(function(ss) {
-			if (ss.ifname) arr(assoc[ss.ifname]).forEach(function(s) {
-				var mac = s && names.normMac(s.mac);
+			if (ss.ifname) stationsOf(ss).forEach(function(e) {
+				var s = e.s, mac = s && names.normMac(s.mac);
 				if (!mac) return;
-				everyone.push({ mac: mac, ips: self.hintAddrs(hintOf(mac), ssidSubnets(ss)) });
+				everyone.push({ mac: mac, ips: self.hintAddrs(hintOf(mac), staSubnets(ss, e.via)) });
 				/* a station of an access point interface: one host using
 				   this device. The far end of a client or mesh interface
 				   is no such station */
@@ -1428,6 +1674,65 @@ return baseclass.extend({
 			var mac = macOf(hop, l3);
 			return mac ? linePort(mac, l3) : null;
 		}, kernel).slice(0, MAX_LINES))) : [];
+		uplinks.forEach(function(u) { u.minus = self.lineVlans(u, devs, raw.ifaces); u.chip = self.lineChip(u, raw.switches); });
+		/* hosts on a network without a bridge (#178: `lan` set on eth0
+		   itself): the neighbours the kernel had confirmed on its device
+		   (luci.vantage wired's `neighbours`), wired hosts on that device,
+		   heard when they were last confirmed. Only on the device of a
+		   network of this device's own (ownNets): one that is up with a
+		   fixed address (static), on a device that
+		   - no line to the internet leaves by (the network the uplink
+		     falls back to while every line is down is no line), nor a
+		     default route of the kernel's;
+		   - carries no interface, up or down, of another protocol than
+		     static or none (a PPPoE session that is down, a DHCP client:
+		     a modem's own network on the WAN's port is upstream), nor one
+		     with a default route in any table, set or waiting;
+		   - is no bridge, no Wi-Fi interface and no VLAN on one, however
+		     many devices lie between (br-lan.20: the bridge's table has
+		     those hosts).
+		   What answers anywhere else is upstream of this device or not
+		   its to list. And only a host that no bridge has heard, on any of
+		   its ports, and that is no station. ownNets[device]: that
+		   network, as lans has them below (the first that qualifies, not
+		   one that is down) */
+		var outDevs = Object.create(null), ownNets = Object.create(null), bridged = Object.create(null);
+		function out(n) { if (typeof n === 'string') outDevs[n] = true; }
+		uplinks.forEach(function(u) { if (u.defaultRoute !== false) [ u.port, u.dev, u.l3dev, u.statsDev ].forEach(out); });
+		arr(raw.routes).forEach(function(r) { out(r && r.dev); });
+		arr(raw.ifaces).forEach(function(i) {
+			var routes = i ? arr(i.route).concat(arr(obj(i.inactive).route)) : [];
+			if (i && ((i.proto !== 'static' && i.proto !== 'none') || routes.some(function(r) { return r && +r.mask === 0; }))) [ i.device, i.l3_device ].forEach(out);
+		});
+		/* a bridge or a Wi-Fi interface, or on one: by the parents netifd
+		   names, else by the name (eth0.3 is on eth0); eight steps at most */
+		function layered(n) {
+			for (var i = 0; typeof n === 'string' && i < 8; i++) {
+				var d = obj(devs[n]);
+				if (d.devtype === 'bridge' || d.type === 'bridge' || self.isWireless(n, devs[n], wlNames)) return true;
+				n = typeof d.parent === 'string' ? d.parent : under(n) !== n ? under(n) : null;
+			}
+			return false;
+		}
+		upIfaces(raw.ifaces).forEach(function(i) {
+			var d = i.l3_device || i.device;
+			if (i.proto === 'static' && typeof d === 'string' && !outDevs[d] && !ownNets[d] && !layered(d))
+				ownNets[d] = { name: String(i.interface), ipv4: arr(i['ipv4-address']).map(function(a) { return a && a.address ? a.address + '/' + a.mask : null; }).filter(Boolean) };
+		});
+		arr(raw.fdb).forEach(function(h) { var m = h && typeof h.bridge === 'string' ? names.normMac(h.mac) : null; if (m) bridged[m] = true; });
+		arr(raw.neigh).forEach(function(h) {
+			var mac = h && names.normMac(h.mac), dev = h && h.dev, prev = mac && fdb[mac];
+			if (!mac || staMacs[mac] || bridged[mac] || typeof dev !== 'string' || !ownNets[dev] || !finite(h.seen) || h.seen < 0) return;
+			if (prev && !(prev.seen > h.seen)) return;
+			if (!prev) wiredMacs.push(mac);
+			fdb[mac] = { port: dev, bridge: null, vlan: null, seen: h.seen, routed: true };
+		});
+		/* the list may be cut where luci.vantage wired's caps are reached
+		   (128 a device, 512 in all): then nobody is said to be offline */
+		var perNeigh = Object.create(null), neighFull = Object.keys(ownNets).length > 0 && arr(raw.neigh).length >= 512;
+		arr(raw.neigh).forEach(function(h) {
+			if (h && typeof h.dev === 'string' && ownNets[h.dev] && (perNeigh[h.dev] = (perNeigh[h.dev] || 0) + 1) >= 128) neighFull = true;
+		});
 		/* the network on each bridge (or bridge VLAN: br-lan.10), and its
 		   IPv4 subnets for the hosts' addresses */
 		var lans = Object.create(null);
@@ -1436,7 +1741,8 @@ return baseclass.extend({
 			if (typeof d === 'string' && i.interface && !lans[d])
 				lans[d] = { name: String(i.interface), ipv4: arr(i['ipv4-address']).map(function(a) { return a && a.address ? a.address + '/' + a.mask : null; }).filter(Boolean) };
 		});
-		function lanOf(h) { return h.bridge ? (h.vlan != null && lans[h.bridge + '.' + h.vlan]) || lans[h.bridge] || null : null; }
+		/* of a host on a network without a bridge: the network that made its device one */
+		function lanOf(h) { return h.bridge ? (h.vlan != null && lans[h.bridge + '.' + h.vlan]) || lans[h.bridge] || null : h.routed ? ownNets[h.port] || null : null; }
 		function wiredSubnets(mac) { var l = lanOf(fdb[mac]); return l && l.ipv4.length ? l.ipv4 : subnets; }
 		wiredMacs.forEach(function(mac) { everyone.push({ mac: mac, ips: self.hintAddrs(hintOf(mac), wiredSubnets(mac)) }); });
 		/* The entries the paired access points' reports add (below) are
@@ -1478,12 +1784,12 @@ return baseclass.extend({
 			var hc = obj(obj(hapd[ss.ifname]).clients);
 			var hmap = Object.create(null);
 			Object.keys(hc).forEach(function(k) { var m = names.normMac(k); if (m) hmap[m] = obj(hc[k]); });
-			arr(assoc[ss.ifname]).forEach(function(s) {
-				var mac = s && names.normMac(s.mac);
+			stationsOf(ss).forEach(function(e) {
+				var s = e.s, mac = s && names.normMac(s.mac);
 				if (!mac) return;
 				var h = hmap[mac] || {}, rx = obj(s.rx), tx = obj(s.tx);
 				var hint = hintOf(mac);
-				var ips = self.hintAddrs(hint, ssidSubnets(ss));
+				var ips = self.hintAddrs(hint, staSubnets(ss, e.via));
 				var std = wifi.clientStd(rx, tx, h);
 				var alias = raw.aliases && raw.aliases[mac];
 				var nm = names.resolve({
@@ -1492,6 +1798,7 @@ return baseclass.extend({
 					vendor: typeof raw.vendor === 'function' ? raw.vendor(names.ouiKey(mac)) : null
 				});
 				var radio = radios.filter(function(r) { return r.id === ss.radio; })[0];
+				var ssNet = !e.via && typeof ss.networks[0] === 'string' && ss.networks[0] ? fmt.safeText(ss.networks[0], 32) : null;
 				var c = {
 					mac: mac,
 					macLabel: fmt.mac(mac),
@@ -1508,6 +1815,17 @@ return baseclass.extend({
 					wps: names.wpsName(h.signature),
 					ips: ips,
 					ifname: ss.ifname,
+					/* the interface of a VLAN it is on, or null (#164) */
+					vlanIf: e.via,
+					/* its SSID's network, as a wired host has one (#178);
+					   none on a VLAN's interface, whose network
+					   luci.vantage wireless does not name: there only the
+					   list's groups guess it from its address (groupNet) */
+					network: ssNet,
+					groupNet: ssNet ? null : netOf(ips),
+					/* the far end of a mesh interface: another node of the
+					   mesh, listed with the stations and no client (#167) */
+					peer: ss.mode === 'mesh',
 					ssid: ss.ssid,
 					ssidId: ss.id,
 					radio: ss.radio,
@@ -1521,6 +1839,10 @@ return baseclass.extend({
 					rx: wifi.phy(rx),
 					tx: wifi.phy(tx),
 					rxBytes: num(rx.bytes), txBytes: num(tx.bytes),
+					/* whose byte counters: 'driver' where the view put
+					   the driver's in for iwinfo's 0 (qcawificfg80211,
+					   luci.vantage stations), else null (iwinfo's) */
+					bytesFrom: s.counters === 'driver' ? 'driver' : null,
 					rxPackets: num(rx.packets), txPackets: num(tx.packets),
 					txRetries: num(tx.retries), txFailed: num(tx.failed),
 					connected: finite(s.connected_time) ? s.connected_time : null,
@@ -1533,7 +1855,7 @@ return baseclass.extend({
 				c.level = wifi.signal(c.signal);
 				c.legacyOnRadio = !!(radio && radio.std && wifi.genRank(c.gen) >= 0 && wifi.genRank(c.gen) < wifi.genRank(wifi.genName(radio.std, radio.band)) &&
 					wifi.genRank(c.gen) <= 4 && wifi.genRank(wifi.genName(radio.std, radio.band)) >= 6);
-				if (radio) { radio.clients++; if (c.legacyOnRadio) radio.legacy++; }
+				if (radio) { if (!c.peer) radio.clients++; if (c.legacyOnRadio) radio.legacy++; }
 				ss.clients++;
 				clients.push(c);
 			});
@@ -1545,6 +1867,14 @@ return baseclass.extend({
 		   address the host hints give it (above). */
 		var perPort = Object.create(null);
 		wiredMacs.forEach(function(mac) { var p = fdb[mac].port; perPort[p] = (perPort[p] || 0) + 1; });
+		/* the devices that others are on (eth0 under eth0.20): the kernel
+		   counts those others' traffic on them too */
+		var carrier = Object.create(null);
+		Object.keys(devs).forEach(function(n) {
+			var p = obj(devs[n]).parent, u = under(n);
+			if (typeof p === 'string') carrier[p] = true;
+			if (u !== n) carrier[u] = true;
+		});
 		var wired = wiredMacs.map(function(mac) {
 			var h = fdb[mac], d = devs[h.port], hint = hintOf(mac), ips = self.hintAddrs(hint, wiredSubnets(mac));
 			/* behind a switch VLAN the port's own link is the CPU's: the
@@ -1570,6 +1900,10 @@ return baseclass.extend({
 				ips: ips,
 				port: h.port,
 				bridge: h.bridge,
+				/* a neighbour on an adapter that carries other devices (the WAN's
+				   VLAN on eth0, #178): the port's traffic is not its own, though
+				   it is alone there */
+				mixed: !!h.routed && !!carrier[h.port],
 				network: lanOf(h) ? lanOf(h).name : null,
 				vlan: h.vlan,
 				seen: h.seen,
@@ -1586,13 +1920,19 @@ return baseclass.extend({
 		/* The paired access points. What they report adds entries, marked
 		   `ap`; a MAC this device lists itself (a station, a wired host,
 		   one of its own, the gateway's) keeps this device's entry, and a
-		   remote entry is never the gateway. Two exceptions, both only for
-		   a wired host this device hears on the very port it hears an
-		   access point's own MAC on, and never the gateway or this device:
+		   remote entry is never the gateway. Three exceptions, all only for
+		   a wired host this device hears on the wire it hears an access
+		   point's own MAC on (that port, or another VLAN of the port's
+		   device: eth0.3 beside eth0.1, where each VLAN is a device of its
+		   own here; sameWire), and never the gateway or this device:
 		   - one the access point reports as its station becomes that
 		     station, out of the wired hosts (a router's view of the Wi-Fi
 		     clients of its wired access points);
-		   - one it reports as its wired host gets a note (`behind`).
+		   - one it reports as its wired host gets a note (`behind`);
+		   - one it reports as an address of its own (the bridge of
+		     another of its networks, #167) is that access point once
+		     more, not one more host: out of the wired hosts, and named
+		     on the access point's own entry there.
 		   A station of this device is never moved. portOf, the port of an
 		   access point: its MAC (the pairing's) unique among them, not the
 		   gateway's, not one of this device's, learned on a wired port,
@@ -1635,7 +1975,15 @@ return baseclass.extend({
 			localHost[h.mac] = h;
 			if (!h.gateway && !ownMacs[h.mac] && !maybeGw[h.mac]) heardAt[h.mac] = h.port;
 		});
-		function behind(a, mac) { return !!portOf[a.id] && heardAt[mac] === portOf[a.id] && mac !== a.mac; }
+		/* the wire an access point is heard on: its port, or another VLAN
+		   of the port's device; not across to a port a line to the
+		   internet leaves by, or from one: what is heard there is
+		   upstream of this device (a bridged WAN on eth0.2 beside the
+		   LAN's eth0.1) */
+		var linePorts = Object.create(null);
+		uplinks.forEach(function(u) { [ u.port, u.dev, u.l3dev, u.statsDev ].forEach(function(n) { if (typeof n === 'string') linePorts[n] = true; }); });
+		function sameWire(p, q) { return p === q || (!linePorts[p] && !linePorts[q] && under(p) === under(q)); }
+		function behind(a, mac) { return !!portOf[a.id] && heardAt[mac] != null && sameWire(heardAt[mac], portOf[a.id]) && mac !== a.mac; }
 		/* ips: the addresses a host moved from the wired list had there */
 		function who(mac, ips) {
 			var alias = raw.aliases && raw.aliases[mac], hint = hintOf(mac);
@@ -1669,8 +2017,31 @@ return baseclass.extend({
 				remote[s.mac] = { a: a, s: s };
 			});
 		});
+		/* The addresses an access point reports as its own (#167): out of
+		   the wired hosts, and named on its own entry there (own), so that
+		   none is taken unseen. Not the MAC of a paired access point, nor
+		   one that another of them reports too, as its own or its
+		   station: a contested claim takes nothing. Another's wired host
+		   it may be: an access point hears the others' addresses on its
+		   ports as it hears any host's. And only while its own entry is a
+		   wired host here to carry them */
+		var claims = Object.create(null), apOwn = Object.create(null);
+		aps.forEach(function(a) {
+			var once = Object.create(null);
+			a.macs.concat(a.sta.map(function(x) { return x.mac; })).forEach(function(m) {
+				if (!once[m]) { once[m] = true; claims[m] = (claims[m] || 0) + 1; }
+			});
+		});
+		aps.forEach(function(a) {
+			var me = a.mac && !remote[a.mac] ? localHost[a.mac] : null;
+			if (me) a.macs.forEach(function(m) {
+				if (!behind(a, m) || macCount[m] || claims[m] !== 1 || remote[m] || apOwn[m]) return;
+				apOwn[m] = true;
+				(me.own || (me.own = { id: a.id, name: a.name, macs: [] })).macs.push(fmt.mac(m));
+			});
+		});
 		var heard = wired.length;
-		wired = wired.filter(function(h) { return !remote[h.mac]; });
+		wired = wired.filter(function(h) { return !remote[h.mac] && !apOwn[h.mac]; });
 		/* a port a host moved away from: who is left on it */
 		if (wired.length !== heard) {
 			var left = Object.create(null);
@@ -1685,6 +2056,10 @@ return baseclass.extend({
 			if (rivals[mac]) c.ap.also = rivals[mac];
 			remote[mac].c = c;
 			c.ifname = null; c.ssid = n.ssid; c.ssidId = null; c.radio = null;
+			/* for the list's groups only (#178): the network this device
+			   heard it on, else its address's; what network it is on
+			   there, the report does not say */
+			c.groupNet = (localHost[mac] && localHost[mac].network) || netOf(c.ips);
 			c.band = n.band; c.bandLabel = wifi.bandLabel(n.band);
 			c.signal = s.signal; c.signalAvg = null; c.noise = null; c.std = null; c.gen = null;
 			c.rx = link(s.rxRate); c.tx = link(s.txRate);
@@ -1712,8 +2087,9 @@ return baseclass.extend({
 				if (won) { if (won.ap.id !== a.id && (!listed[w.mac] || behind(a, w.mac))) won.ap.also = rival(w.mac, a); return; }
 				if (listed[w.mac]) return;
 				var h = who(w.mac), speed = w.speed ? { mbps: w.speed, duplex: null } : null;
-				/* on no port of this device */
-				h.port = ''; h.bridge = null; h.network = null; h.vlan = null; h.seen = null; h.peers = 1; h.shared = false;
+				/* on no port of this device, on no network of its own; the
+				   list's groups put it under its address's (#178) */
+				h.port = ''; h.bridge = null; h.network = null; h.groupNet = netOf(h.ips); h.vlan = null; h.seen = null; h.peers = 1; h.shared = false;
 				h.speed = speed; h.carrier = null; h.switch = null; h.switchPort = null; h.gateway = false;
 				h.ap = { id: a.id, name: a.name, addr: a.addr, port: w.port, speed: speed, rate: traffic(w) };
 				taken[w.mac] = h;
@@ -1806,6 +2182,8 @@ return baseclass.extend({
 		   details */
 		var here = Object.create(null);
 		[ clients, wired ].forEach(function(l) { l.forEach(function(c) { here[c.mac] = true; }); });
+		/* nor an address left out as an access point's own: it is there, on that entry */
+		Object.keys(apOwn).forEach(function(m) { here[m] = true; });
 		var offline = Object.keys(obj(raw.aliases)).filter(function(mac) {
 			return names.normMac(mac) === mac && !here[mac] && !ownMacs[mac];
 		}).slice(0, names.ALIAS_MAX).map(function(mac) {
@@ -1847,6 +2225,10 @@ return baseclass.extend({
 			ssids: ssids,
 			clients: clients,
 			wiredHosts: wired,
+			/* the devices whose neighbours are wired hosts (networks
+			   without a bridge, #178), and whether their list may be cut */
+			routedDevs: Object.keys(ownNets),
+			neighFull: neighFull,
 			/* the named devices in neither list */
 			offline: offline,
 			/* its Ethernet ports (ports): the Ports tile's */
@@ -1858,11 +2240,13 @@ return baseclass.extend({
 	},
 
 	/* SSIDs with the same name and security across radios -> one entry
-	   { key, ssid, security, bands: [..], ids: [..], clients } */
+	   { key, ssid, security, bands: [..], ids: [..], clients }. The same
+	   security is the same protocol at the same rating: WPA2 that lets
+	   TKIP in is not shown as the WPA2 beside it that does not */
 	groupSsids: function(ssids) {
 		var out = [], idx = Object.create(null);
 		arr(ssids).forEach(function(s) {
-			var k = s.ssid + '\u0000' + s.security.short;
+			var k = s.ssid + '\u0000' + s.security.short + '\u0000' + (s.security.tone || '');
 			if (!idx[k]) { idx[k] = { key: k, ssid: s.ssid, security: s.security, pmf: s.pmf, hidden: s.hidden, bands: [], ids: [], radios: [], clients: 0, up: false }; out.push(idx[k]); }
 			var g = idx[k];
 			if (s.band && g.bands.indexOf(s.band) < 0) g.bands.push(s.band);

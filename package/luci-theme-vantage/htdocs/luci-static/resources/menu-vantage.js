@@ -65,7 +65,7 @@ const MOTION_EVENT = 'vantage:tick';
    key, also what the dashboard reads under another theme) counts until
    the router has one. */
 /* this package's version, as its Makefile has it (tests/version.test.js) */
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 /* Check for updates (Appearance): when asked, and never on its own unless
    the daily check below is on, the browser reads the project's 24.10
    package list on GitHub Pages (the same release as 25.12's), without
@@ -99,9 +99,15 @@ const LOOK = {
 	/* what shows next to the logo; the hostname and model come from system board */
 	brand: { own: 'vantage.brand.own', before: 'vantage.brand', ok: [ 'none', 'hostname', 'model' ] },
 	/* what the dashboard reads traffic in; the app's own (fmt.setSpeedUnits) */
-	units: { own: 'vantage.units.own', before: 'vantage.units', ok: [ 'bits', 'bytes' ] }
+	units: { own: 'vantage.units.own', before: 'vantage.units', ok: [ 'bits', 'bytes' ] },
+	/* how often the dashboard rates the clients it can rate faster, in
+	   seconds (#178); it reads data-vt-rates at each step */
+	rates: { own: 'vantage.rates.own', before: 'vantage.rates', ok: [ '5', '2' ] }
 };
 const LOOK_SYNC = 'vantage.look';         /* another tab saved one: { name, value } */
+const LOOK_LOCK = 'vantage.look.save';    /* one tab saves at a time (lookWrite) */
+const LOOK_LOCK_TICK = 50;                /* ms from writing the lock to reading it back, and between tries */
+const LOOK_LOCK_MS = 5000;                /* a lock this old was left behind; and the longest a save waits for one */
 const LOOK_SET_EVENT = 'vantage:backdrop-set';   /* the dashboard's own picker hands its pick over */
 /* The dashboard's Customize saves its chart style, network path form and
    layouts with the Appearance, in one write when it is done: { values,
@@ -109,7 +115,7 @@ const LOOK_SET_EVENT = 'vantage:backdrop-set';   /* the dashboard's own picker h
 const VIEW_SAVE_EVENT = 'vantage:view-save';
 const VIEW_CHARTS = [ 'overlay', 'log', 'mirror', 'mirror-split', 'lanes' ];
 const VIEW_PATHS = [ 'full', 'compact' ];
-const VIEW_LAYOUT = /^(default|[a-z]{1,8}:[0-3]:[1-4](:h)?( [a-z]{1,8}:[0-3]:[1-4](:h)?){0,11})$/;
+const VIEW_LAYOUT = /^(default|[a-z]{1,8}:[0-3]:[1-4](:h)?( [a-z]{1,8}:[0-3]:[1-4](:h)?){0,12})$/;
 /* The palette finds more than pages where someone answers PALETTE_EVENT:
    the dashboard, while its page is open, with its clients, radios, Wi-Fi
    networks and interfaces (luci-app-vantage view/vantage/overview.js,
@@ -248,6 +254,24 @@ function listedVersion(text) {
 	const m = block && /^Version: (\S+)$/m.exec(block);
 	return m && versionParts(m[1]) ? m[1].replace(/-r\d+$/, '') : null;
 }
+/* The list's text, no more than UPDATE_MAX bytes of it: read as it
+   arrives and called off there, so a list that gives no length, or one
+   sent compressed, is never taken whole. A browser that hands out no
+   stream takes it whole, as before. */
+function listText(r) {
+	const reader = r.body && typeof r.body.getReader === 'function' && typeof TextDecoder === 'function' ? r.body.getReader() : null;
+	if (!reader) return r.text();
+	const dec = new TextDecoder();
+	let text = '', left = UPDATE_MAX;
+	const more = () => reader.read().then(c => {
+		if (c.done) return text + dec.decode();
+		const part = c.value.subarray(0, left);
+		text += dec.decode(part, { stream: true });
+		left -= part.length;
+		return left > 0 ? more() : Promise.resolve(reader.cancel()).then(() => text, () => text);
+	});
+	return more();
+}
 /* the daily check's last try as kept, { at, latest }: a time, and a
    version or null (none read); null for anything else */
 function updateMemory(text) {
@@ -274,10 +298,47 @@ function lookValue(ok, list) {
 	for (const v of list) if (ok.indexOf(v) >= 0) return v;
 	return ok[0];
 }
+/* A save's turn without Web Locks: the lock is a key in this browser's
+   storage, { token, at }. A tab writes its own, waits a tick and reads it
+   back, and has the turn only if the key still carries its token: of two
+   tabs writing at once the later write stands, and the other waits for
+   the key to go. A lock older than LOOK_LOCK_MS was left behind (a tab
+   closed mid-save) and is taken. The lock never stops a save: storage
+   that keeps nothing (no lock to read right after writing one), or a
+   turn not had within LOOK_LOCK_MS, and it saves as before, without
+   the lock. Not as strict as a real lock: a save that takes
+   longer than LOOK_LOCK_MS, or one that gave up waiting, can still run
+   beside another. */
+function lookTurn(write) {
+	const token = Math.random().toString(36).slice(2) + '.' + Date.now().toString(36), started = Date.now();
+	const lock = () => { let l = null; try { l = JSON.parse(storageGet(LOOK_LOCK)); } catch (e) {} return l && typeof l.at === 'number' ? l : null; };
+	const mine = () => { const l = lock(); return !!l && l.token === token; };
+	const free = () => { if (mine()) storageSet(LOOK_LOCK, null); };
+	const later = f => new Promise(r => setTimeout(r, LOOK_LOCK_TICK)).then(f);
+	const turn = () => {
+		const now = Date.now(), waited = now - started, l = lock();
+		if (waited < 0 || waited >= LOOK_LOCK_MS) return write();
+		if (l && l.token !== token && now >= l.at && now - l.at < LOOK_LOCK_MS) return later(turn);
+		storageSet(LOOK_LOCK, JSON.stringify({ token: token, at: now }));
+		/* no lock there at all: this storage keeps nothing. Another tab's,
+		   landed in between, is no such case: the tick below finds it */
+		if (!lock()) return write();
+		return later(() => mine() ? write().then(v => { free(); return v; }, e => { free(); throw e; }) : turn());
+	};
+	return turn();
+}
+/* One save: revert, set, commit, on staging that every tab of this login
+   shares. So one tab at a time, or another tab's revert would drop what
+   this one has set before its commit, and both would say saved: under a
+   Web Lock, which reaches as far as the login does (this browser's tabs),
+   and where the browser has none (a page not served over HTTPS), under
+   the lock kept in its storage (lookTurn). */
 function lookWrite(values) {
-	return callLookRevert('vantage_theme')
+	const write = () => callLookRevert('vantage_theme')
 		.then(() => callLookSet('vantage_theme', 'appearance', values))
 		.then(() => callLookCommit('vantage_theme').catch(e => callLookRevert('vantage_theme').then(() => { throw e; }, () => { throw e; })));
+	const locks = typeof navigator === 'object' && navigator ? navigator.locks : null;
+	return locks && typeof locks.request === 'function' ? locks.request(LOOK_LOCK, write) : lookTurn(write);
 }
 function viewValue(name, value) {
 	if (name === 'chart') return VIEW_CHARTS.indexOf(value) >= 0;
@@ -294,6 +355,7 @@ function setLookAttr(root, name, value) {
 	else if (name === 'unfocused') root.setAttribute('data-vt-look-unfocused', value);
 	else if (name === 'brand') root.setAttribute('data-vt-look-brand', value);
 	else if (name === 'units') root.setAttribute('data-vt-look-units', value);
+	else if (name === 'rates') root.setAttribute('data-vt-look-rates', value);
 }
 function storageSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} }
 
@@ -452,12 +514,19 @@ function paletteLayout(results) {
 	});
 }
 
-/* cells holding only addresses, counters, rates or durations get the mono stack */
-const UNITS = /(?<![A-Za-z])(?:[kKMGTP]?i?B(?:\/s)?|[kMG]?bit\/s|[kMG]?bps|dBm|dB|[kMG]?Hz|ms|us|MCS|NSS|EHT|HE|VHT|HT|pkts?|packets|bytes|min|d|h|m|s)(?![A-Za-z])/g;
+/* what makes a description part of the form and not help text: a control
+   or a LuCI widget in it (a hidden input alone is a form's bookkeeping) */
+const HELP_NOT = 'input:not([type="hidden"]), select, textarea, button, .btn, .cbi-button, .cbi-dropdown, .cbi-dynlist';
+
+/* cells holding only addresses, counters, rates or durations get the mono
+   stack. A unit starts the text or follows something that is no letter,
+   which the pattern takes with it and technical() puts back: a lookbehind
+   would say the same, and Safari before 16.4 cannot read this file with one */
+const UNITS = /(^|[^A-Za-z])(?:[kKMGTP]?i?B(?:\/s)?|[kMG]?bit\/s|[kMG]?bps|dBm|dB|[kMG]?Hz|ms|us|MCS|NSS|EHT|HE|VHT|HT|pkts?|packets|bytes|min|d|h|m|s)(?![A-Za-z])/g;
 function technical(text) {
 	const t = text.trim();
 	if (!t || t.length > 120 || !/\d/.test(t)) return false;
-	const rest = t.replace(UNITS, '');
+	const rest = t.replace(UNITS, '$1');
 	return /\d/.test(rest) && /^[\s0-9a-fA-F.:,\/%()+\-x[\]~=]*$/.test(rest);
 }
 
@@ -583,7 +652,11 @@ function helpCut(desc, cs, line) {
 	const rects = range.getClientRects(), r = rects[rects.length - 1];
 	const box = desc.getBoundingClientRect();
 	if (!r || r.bottom > box.top + (parseFloat(cs.paddingTop) || 0) + line + 1) return null;
-	return Math.ceil(r.right - box.left) + 1;
+	/* Round, don't ceil+1: the cut has to stop at the last character's
+	   advance edge. Ceiling past it reaches into the next glyph, whose
+	   left edge then shows as a sliver (a stray dot after a CJK full
+	   stop). Rounding lands on the boundary itself. */
+	return Math.max(1, Math.round(r.right - box.left));
 }
 
 /* Where the text of a folded help line ends: a line that wraps early (a
@@ -595,7 +668,9 @@ function helpLineEnd(desc, cs, line) {
 	const box = desc.getBoundingClientRect(), limit = box.top + (parseFloat(cs.paddingTop) || 0) + line + 1;
 	let right = 0;
 	for (const r of range.getClientRects()) if (r.width && r.bottom <= limit) right = Math.max(right, r.right);
-	return right ? Math.ceil(right - box.left) : null;
+	/* same rounding as helpCut: stop on the advance edge, never cross into
+	   the next glyph */
+	return right ? Math.max(1, Math.round(right - box.left)) : null;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1935,6 +2010,22 @@ return baseclass.extend({
 		this.syncAppearance();
 	},
 
+	ratesPref() {
+		return this.lookPref('rates');
+	},
+
+	setRatesPref(pref) {
+		this.setLook('rates', pref, () => this.applyRates());
+	},
+
+	/* the dashboard reads the one in force from data-vt-rates at each step
+	   of its lane: no event */
+	applyRates() {
+		const v = this.ratesPref();
+		if (this.root.getAttribute('data-vt-rates') !== v) this.root.setAttribute('data-vt-rates', v);
+		this.syncAppearance();
+	},
+
 	setupTheme() {
 		const toggle = document.getElementById('vt-theme');
 		if (toggle) toggle.addEventListener('click', () => { if (this.themeNext) this.setTheme(this.themeNext); });
@@ -1976,6 +2067,7 @@ return baseclass.extend({
 			this.applyPower();
 			this.applyUnfocused();
 			this.applyUnits();
+			this.applyRates();
 			this.applyBrand();
 		});
 		/* the dashboard's own picker (Customize), saved as Appearance's */
@@ -2001,6 +2093,7 @@ return baseclass.extend({
 		this.applyPower();
 		this.applyUnfocused();
 		this.applyUnits();
+		this.applyRates();
 		this.applyBrand();
 		this.applyUpdate();
 	},
@@ -2013,7 +2106,7 @@ return baseclass.extend({
 	   scrolling the page close it. */
 	/* one of Appearance's radio groups */
 	appearGroup(name, legend, opts, set) {
-		const look = { 'vt-colour': 'theme', 'vt-logo-name': 'brand', 'vt-login': 'login', 'vt-backdrop': 'backdrop', 'vt-units': 'units', 'vt-power': 'power', 'vt-unfocused': 'unfocused' }[name];
+		const look = { 'vt-colour': 'theme', 'vt-logo-name': 'brand', 'vt-login': 'login', 'vt-backdrop': 'backdrop', 'vt-units': 'units', 'vt-rates': 'rates', 'vt-power': 'power', 'vt-unfocused': 'unfocused' }[name];
 		return E('fieldset', { 'class': 'vt-appear-set' }, [
 			E('legend', {}, [ legend ]),
 			E('div', { 'class': 'vt-appear-track' }, opts.map(o => {
@@ -2035,11 +2128,21 @@ return baseclass.extend({
 	},
 
 	/* the dashboard's groups: its network path's background, its traffic's
-	   unit, and the low-power mode */
+	   unit, how often it rates clients, and the low-power mode */
 	dashboardGroups() {
 		return [ this.backdropGroup(),
 			this.appearGroup('vt-units', _('Speed units'), [ [ 'bits', _('Bits/s') ], [ 'bytes', _('Bytes/s') ] ], v => this.setUnitsPref(v)),
+			this.ratesGroup(),
 			this.appearGroup('vt-power', _('Low-power router'), [ [ 'normal', _('Off') ], [ 'low', _('On') ] ], v => this.setPowerPref(v)) ];
+	},
+
+	/* Client rates, with what goes faster in a line under it */
+	ratesGroup() {
+		const set = this.appearGroup('vt-rates', _('Client rates'), [ [ '5', _('Every 5 s') ], [ '2', _('Every 2 s') ] ], v => this.setRatesPref(v));
+		set.setAttribute('aria-describedby', 'vt-rates-help');
+		set.appendChild(E('p', { 'class': 'vt-appear-note', 'id': 'vt-rates-help' }, [
+			_('Every 2 s for this router\'s Wi-Fi clients and hosts alone on a port; per-device traffic reads every 2 s where it can. Other rates as often as their source reads them. Low-power router turns it off.') ]));
+		return set;
 	},
 
 	appearanceEl() {
@@ -2124,7 +2227,7 @@ return baseclass.extend({
 		return fetch(UPDATE_INDEX, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', signal: ctl ? ctl.signal : undefined })
 			.then(r => {
 				const size = r.headers && r.headers.get ? +r.headers.get('content-length') : 0;
-				return r.ok && !(size > UPDATE_MAX) ? r.text() : Promise.reject(new Error(r.ok ? 'too large' : 'HTTP ' + r.status));
+				return r.ok && !(size > UPDATE_MAX) ? listText(r) : Promise.reject(new Error(r.ok ? 'too large' : 'HTTP ' + r.status));
 			})
 			.then(text => {
 				clearTimeout(timer);
@@ -2227,7 +2330,7 @@ return baseclass.extend({
 
 	syncAppearance() {
 		if (!this.appear) return;
-		const now = { 'vt-colour': this.themePref(), 'vt-logo-name': this.brandPref(), 'vt-login': this.loginPref(), 'vt-backdrop': this.backdropPref(), 'vt-units': this.unitsPref(), 'vt-power': this.powerPref(), 'vt-unfocused': this.unfocusedPref(), 'vt-update': this.updatePref() };
+		const now = { 'vt-colour': this.themePref(), 'vt-logo-name': this.brandPref(), 'vt-login': this.loginPref(), 'vt-backdrop': this.backdropPref(), 'vt-units': this.unitsPref(), 'vt-rates': this.ratesPref(), 'vt-power': this.powerPref(), 'vt-unfocused': this.unfocusedPref(), 'vt-update': this.updatePref() };
 		Array.prototype.forEach.call(this.appear.querySelectorAll('input[type="radio"]'), r => { r.checked = (now[r.name] === r.value); });
 		const state = this.lookState();
 		const note = state === 'relogin' ? _('Log in again to save Appearance for every browser.')
@@ -2512,6 +2615,9 @@ return baseclass.extend({
 	},
 
 	decorateForms() {
+		/* a view that rewrote a description took its (i) with it: the box
+		   that button opened has nothing to belong to */
+		if (this.helpBtn && !this.helpBtn.isConnected) this.closeHelp(false);
 		document.querySelectorAll('.cbi-value > .cbi-value-title + .cbi-value-field > .cbi-value-description:not(.vt-help-text)')
 			.forEach(desc => this.addFieldHelp(desc));
 		document.querySelectorAll(':is(.cbi-map-descr, .cbi-section-descr):not(:has(> .vt-help))')
@@ -2729,8 +2835,12 @@ return baseclass.extend({
 	   with one of those never folds.
 	   Field help: the button sits in the label column, after the field,
 	   because LuCI's label click handler finds the widget through
-	   nextElementSibling. */
+	   nextElementSibling. A description that holds a control or one of
+	   LuCI's widgets (HELP_NOT) is part of the form, not help (an app's
+	   "Check update" buttons, #184): it stays as it is, an intro too. One
+	   that is folded already is not looked at again. */
 	addFieldHelp(desc) {
+		if (desc.querySelector(HELP_NOT)) return;
 		const row = desc.parentNode.parentNode;
 		const title = row.querySelector(':scope > .cbi-value-title');
 		row.appendChild(this.helpToggle(desc, row, _('Show full help: %s').format(title.textContent.trim())));
@@ -2743,7 +2853,15 @@ return baseclass.extend({
 	   the next pass adds the button again. The folded line opens the box on
 	   a click too, a bigger target on touch than the icon. */
 	addIntroHelp(desc) {
-		if (desc.closest('.vt-app') || !desc.textContent.trim()) return;
+		if (desc.closest('.vt-app')) return;
+		/* nothing to fold: no text, or a control in it (HELP_NOT). Where a
+		   view rewrote an intro that was folded, the fold's marks go with
+		   the button it lost */
+		if (!desc.textContent.trim() || desc.querySelector(HELP_NOT)) {
+			desc.removeAttribute('data-v-help');
+			desc.removeAttribute('data-v-end');
+			return;
+		}
 		desc.insertBefore(this.helpToggle(desc, desc, _('Show full description')), desc.firstChild);
 		if (desc._vtIntroClick) return;
 		desc._vtIntroClick = true;
@@ -2863,8 +2981,8 @@ return baseclass.extend({
 		/* a click on an intro's folded line toggles the box itself */
 		document.addEventListener('pointerdown', ev => {
 			if (!this.helpBtn || pop.contains(ev.target) || this.helpBtn.contains(ev.target)) return;
-			const intro = this.helpBtn.parentNode;
-			if (intro.matches('.cbi-map-descr, .cbi-section-descr') && intro.contains(ev.target)) return;
+			const intro = this.helpBtn.parentNode;      // none once a view removed the button
+			if (intro && intro.matches('.cbi-map-descr, .cbi-section-descr') && intro.contains(ev.target)) return;
 			this.closeHelp(false);
 		}, true);
 		window.addEventListener('resize', () => this.closeHelp(false));
@@ -2876,7 +2994,7 @@ return baseclass.extend({
 	hoverHelp(btn, desc) {
 		if (this.helpPinned) return;
 		window.clearTimeout(this.helpTimer);
-		this.helpTimer = window.setTimeout(() => this.openHelp(btn, desc, false, false), this.helpBtn ? 0 : 120);
+		this.helpTimer = window.setTimeout(() => { if (btn.isConnected) this.openHelp(btn, desc, false, false); }, this.helpBtn ? 0 : 120);
 	},
 
 	leaveHelp() {

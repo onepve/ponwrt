@@ -10,11 +10,31 @@
 
 /* ------------------------------------------------------------ 1. tokens */
 
+/* The fixed-width font comes with the theme: JetBrains Mono (SIL Open Font
+   License 1.1, fonts/OFL.txt), weights 400 to 700, without its code
+   ligatures, cut down by dev/fonts/build.sh to these ranges, a selection
+   of its Latin and Cyrillic. A system's own
+   "monospace" is not always fixed-width (#186), and logs, addresses and
+   counters should line up on every device. The router serves the files
+   (?h= is the start of a file's SHA-256, as for the icons, so a changed
+   file is never served from cache); letters of other scripts come from the
+   system's fonts named after it. */
+@font-face {
+	font-family: "JetBrains Mono"; font-style: normal; font-weight: 400 700; font-display: swap;
+	src: url("fonts/jetbrains-mono-latin.woff2?h=b1454db7") format("woff2");
+	unicode-range: U+0020-007E, U+00A0-0131, U+0134-017F, U+0218-021B, U+1E9E, U+2010, U+2013-2014, U+2018-201A, U+201C-201E, U+2020-2022, U+2026, U+2030, U+2032-2033, U+2039-203A, U+20AC, U+2122, U+2190-2193, U+2212, U+221E, U+2248, U+2260, U+2264-2265, U+FFFD;
+}
+@font-face {
+	font-family: "JetBrains Mono"; font-style: normal; font-weight: 400 700; font-display: swap;
+	src: url("fonts/jetbrains-mono-cyrillic.woff2?h=cb074ca3") format("woff2");
+	unicode-range: U+0401-040C, U+040E-044F, U+0451-045C, U+045E-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
 :root {
 	color-scheme: light;
 
 	--font: system-ui, -apple-system, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
-	--mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", "Cascadia Mono", Menlo, Consolas, monospace;
+	--mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", "Cascadia Mono", Menlo, Consolas, monospace;
 
 	--fs-micro: 10.5px;
 	--fs-sm: 12px;
@@ -1137,6 +1157,10 @@ legend { font-size: var(--fs-md); font-weight: 600; padding: 0; margin-bottom: v
 	transition: border-color .12s, box-shadow .12s;
 }
 .vt-main textarea, .cbi-input-textarea, .modal textarea { max-width: 100%; min-height: 88px; font-family: var(--mono); font-size: var(--fs-sm); resize: vertical; }
+/* a view's own inline "font-family: monospace" (the output box of
+   Diagnostics, many an app's log) asks the system for its fixed-width font,
+   the one that is not fixed-width everywhere (#186) */
+:is(.vt-main, .modal) [style*="monospace" i] { font-family: var(--mono) !important; }
 /* read-only text (System and Kernel log) is a viewer, not a field: full width */
 .vt-main textarea[readonly] { max-width: none; }
 /* System notes follow the neighbouring single-line fields. */
@@ -1209,26 +1233,31 @@ input[readonly] { cursor: default; }
 :is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) option:disabled { color: var(--text-3); }
 
 /* a select's list drawn in the page (customizable select, Chromium 135+)
-   gets the .cbi-dropdown list's look. Not listboxes, nor a select LuCI
-   sizes itself (width:auto, Wireless "Operating frequency"): base-select
-   sizes a field to its chosen label, not its longest. The dashboard
+   gets the .cbi-dropdown list's look. Not listboxes. The dashboard
    styles its own. */
 @supports (appearance: base-select) {
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *),
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *)::picker(select) { appearance: base-select; }
+	/* a select LuCI sizes itself (width:auto: Wireless "Operating
+	   frequency", its mode, band, channel and width). A drawn list sizes
+	   the field to its chosen label, not its longest, so each keeps room
+	   for its usual longest one: the row does not jump with a choice, and
+	   a field with nothing chosen is still a field */
+	:is(.vt-main, .modal) select[style*="width:auto"]:not([multiple], [size], .vt-app *) { min-inline-size: 6em; }
+	:is(.vt-main, .modal) select.channel[style*="width:auto"]:not([multiple], [size], .vt-app *) { min-inline-size: 10em; }
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *),
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *)::picker(select) { appearance: base-select; }
 	/* the field as before: base-select makes it a flex box with the value
 	   at the top (2px high, 6px on touch) and free to wrap; centre it on
 	   one line, cut at the content edge as the native field cuts it */
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *) {
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) {
 		align-items: center;
 		white-space: nowrap;
 		overflow: clip; overflow-clip-margin: content-box;
 	}
 	/* the theme draws the arrow */
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *)::picker-icon { display: none; }
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *)::picker-icon { display: none; }
 	/* focus moves to an option while the list is open: the field keeps its
 	   ring and its arrow turns to the signal, as on an open .cbi-dropdown */
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *):open {
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *):open {
 		border-color: var(--focus);
 		box-shadow: 0 0 0 1px var(--focus), 0 0 0 4px var(--accent-soft);
 		background-image: linear-gradient(45deg, transparent 50%, var(--accent-text) 50%), linear-gradient(135deg, var(--accent-text) 50%, transparent 50%);
@@ -1237,7 +1266,7 @@ input[readonly] { cursor: default; }
 	   is more room there; 50vh at most, as .cbi-dropdown, and never past
 	   the screen (100% is the room beside the field: less the 8px of
 	   margins below, an 8px gutter across) */
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *)::picker(select) {
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *)::picker(select) {
 		margin: 4px 0;
 		padding: 4px;
 		min-inline-size: anchor-size(self-inline);
@@ -1252,7 +1281,7 @@ input[readonly] { cursor: default; }
 		scrollbar-width: thin;
 	}
 	/* choices as .cbi-dropdown's: long ones wrap */
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *) option {
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) option {
 		min-block-size: calc(var(--ctl-h) - 4px);
 		padding: 4px 8px;
 		border-radius: var(--r-sm);
@@ -1263,18 +1292,18 @@ input[readonly] { cursor: default; }
 	/* the chosen one in the signal (fill and weight, no check mark); the
 	   one under the pointer or the keyboard on --s4, the keyboard's with
 	   the accent bar */
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *) option::checkmark { display: none; }
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) option::checkmark { display: none; }
 	/* the tint over an opaque fill: apps that copy a select's option colour
 	   onto their own list (PassWall's node picker) would get a see-through one */
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *) option:checked { color: var(--accent-text); font-weight: 600; background: linear-gradient(var(--accent-soft) 0 0) var(--s2); }
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *) option:is(:hover, :focus-visible) { background: var(--s4); color: var(--text); outline: none; }
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *) option:focus-visible { box-shadow: inset 2px 0 0 var(--accent-text); }
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *) option:disabled { color: var(--text-3); background: none; cursor: not-allowed; }
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) option:checked { color: var(--accent-text); font-weight: 600; background: linear-gradient(var(--accent-soft) 0 0) var(--s2); }
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) option:is(:hover, :focus-visible) { background: var(--s4); color: var(--text); outline: none; }
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) option:focus-visible { box-shadow: inset 2px 0 0 var(--accent-text); }
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) option:disabled { color: var(--text-3); background: none; cursor: not-allowed; }
 	/* a group's label: quiet, its choices as any other */
-	:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *) optgroup { color: var(--text-3); font-weight: 600; }
+	:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) optgroup { color: var(--text-3); font-weight: 600; }
 	/* touch: each choice is a touch target, as the dropdown's */
 	@media (pointer: coarse) {
-		:is(.vt-main, .modal) select:not([multiple], [size], [style*="width:auto"], .vt-app *) option { min-block-size: var(--ctl-h); }
+		:is(.vt-main, .modal) select:not([multiple], [size], .vt-app *) option { min-block-size: var(--ctl-h); }
 	}
 }
 
@@ -2042,6 +2071,9 @@ div:has(> .ifacebox > .ifacebox-head.cbi-tooltip-container) {
 	align-items: stretch !important; justify-items: stretch !important;
 }
 div:has(> .ifacebox > .ifacebox-head.cbi-tooltip-container) > .ifacebox { width: 100% !important; max-width: none !important; margin: 0 !important; }
+/* a counter stays on one line with its unit: ImmortalWrt prints two
+   decimals ("184.31 MiB"), and the unit dropped to a line of its own (#168) */
+.ifacebox-head.cbi-tooltip-container + .ifacebox-body > .cbi-tooltip-container { white-space: nowrap; }
 .ifacebox:has(.cbi-tooltip-container) > :first-child { border-radius: calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px) 0 0; }
 .ifacebox:has(.cbi-tooltip-container) > :last-child { border-radius: 0 0 calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px); }
 .ifacebox-head.active { background: var(--accent-soft); color: var(--accent-text); }
