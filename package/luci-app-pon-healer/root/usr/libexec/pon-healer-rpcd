@@ -188,8 +188,8 @@ ncfg() {
 }
 
 # 读通知配置
-# 整条地址里的 token 一律以 *** 下发，界面不接触明文；
-# 保存时原样带回 *** 就表示"没改"，后端沿用真值。
+# 地址原样下发（含 token）。这是自己家的光猫，只有登录后台才看得到，
+# 遮起来反而让人没法核对、没法改。
 notify_get() {
 	local en url tmo rec tp
 
@@ -202,25 +202,18 @@ notify_get() {
 	local configured=0
 	[ -f "$NOTIFY_CONF" ] && configured=1
 
-	# 地址里的 token 用 *** 遮住再下发：界面上不需要看到明文，
-	# 但也不再拆成单独字段 —— 用户只维护一整条地址。
-	# 保存时若这一位还是 ***，后端会把真实地址原样写回，不会被覆盖掉。
-	local shown=""
-	if [ -n "$url" ]; then
-		shown="$(printf '%s' "$url" | sed -E 's#(token=)[^&]*#\1***#g')"
-	fi
-
 	printf '{"configured":%s,"enabled":"%s","url":"%s","timeout":"%s","title_prefix":"%s","notify_on_recover":"%s"}' \
-		"$configured" "$(json_escape "$en")" "$(json_escape "$shown")" \
+		"$configured" "$(json_escape "$en")" "$(json_escape "$url")" \
 		"$(json_escape "$tmo")" "$(json_escape "$tp")" "$(json_escape "$rec")"
 }
 
 notify_set() {
-	local en="$1" url="$2" tp="$3" tmo="$4" rec="$5"
+	local en="$1" url="$2" tp="$3" tmo="$4" rec="$5" keep="${6:-0}"
 
-	# 地址为空、或仍是带 *** 的遮罩形态，说明用户没改这一栏，
-	# 沿用配置里真实的那一条（否则一保存就把 token 抹成字面 ***）。
-	if [ -z "$url" ] || printf '%s' "$url" | grep -q '\*\*\*'; then
+	# 地址为空、或前端明确说"这一栏没动过"（keep=1），
+	# 都沿用配置里真实的那一条，避免把已存地址覆盖成空。
+	# 判据不用 ***：真值里万一本来就有星号，靠字符串匹配会误判。
+	if [ -z "$url" ] || [ "$keep" = "1" ]; then
 		url="$(ncfg url '')"
 	fi
 

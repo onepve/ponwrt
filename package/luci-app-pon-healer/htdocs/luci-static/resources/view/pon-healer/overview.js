@@ -7,45 +7,34 @@
 'require ui';
 
 return view.extend({
-	// ---- 轻提示条：不挡屏、不带按钮、按字数自动消失 ----
-	//
-	// 刻意不用 ui.addTimeLimitedNotification —— 它自带一个「关闭」按钮，
-	// 还得点一下才能消掉，用户明确说过这样很难用。
-	// 这里固定在视口右上角，超时自己淡出，不拦截任何点击。
-	//
-	// 停留时长按字数算：中文正常阅读约 4 字/秒，每字 250ms 再加 1.5 秒起步，
-	// 4 秒为下限、12 秒封顶。原来写死 3~5 秒，带文件名的长句（40 字以上）
-	// 折算下来 8 字/秒，眼睛根本跟不上就没了。
-	_notifySeq: 0,
-	notify: function(text, type) {
-		var s = String(text || '');
-		var ms = Math.min(12000, Math.max(4000, Math.round(s.length * 250 + 1500)));
 
+
+	// ---- 结果提示：一律弹窗，必须点「知道了」才关 ----
+	//
+	// 早先用的是两种一闪而过的提示（右上角轻提示、顶部横幅），
+	// 用户的原话是"根本看不到就没了"，尤其带文件名、带大小的长句。
+	// 现在统一成模态框：信息看得清、不会误点穿、关掉才算确认过。
+	//
+	// type: success 绿 / error 红 / warning 橙 / info 中性
+	alert: function(text, type) {
 		var color = '#2e7d32';
-		if (type === 'error') color = '#c62828';
-		else if (type === 'warning' || type === 'warn') color = '#ef6c00';
+		var title = '操作完成';
+		if (type === 'error') { color = '#c62828'; title = '操作没有成功'; }
+		else if (type === 'warning' || type === 'warn') { color = '#ef6c00'; title = '请注意'; }
 
-		var id = 'ph-tip-' + (++this._notifySeq);
-		var tip = E('div', {
-			'id': id,
-			'style': 'position:fixed;top:14px;right:16px;z-index:9999;max-width:min(460px,72vw);' +
-				'padding:10px 16px;border-radius:8px;font-size:13px;line-height:1.55;' +
-				'color:' + color + ';background:var(--background-color-high,#fff);' +
-				'border:1px solid ' + color + ';box-shadow:0 4px 14px rgba(0,0,0,.16);' +
-				'opacity:0;transition:opacity .25s;pointer-events:none;word-break:break-word'
-		}, s);
-
-		document.body.appendChild(tip);
-		requestAnimationFrame(function() { tip.style.opacity = '1'; });
-
-		window.setTimeout(function() {
-			tip.style.opacity = '0';
-			window.setTimeout(function() {
-				if (tip.parentNode) tip.parentNode.removeChild(tip);
-			}, 300);
-		}, ms);
-
-		return tip;
+		ui.showModal(_(title), [
+			E('div', {
+				'style': 'font-size:13.5px;line-height:1.75;word-break:break-word;' +
+					'white-space:pre-line;' +
+					'padding-left:12px;border-left:3px solid ' + color + ';color:' + color
+			}, String(text == null ? '' : text)),
+			E('div', { 'class': 'right', 'style': 'margin-top:16px' }, [
+				E('button', {
+					'class': 'cbi-button cbi-button-apply',
+					'click': ui.hideModal
+				}, _('知道了'))
+			])
+		]);
 	},
 
 	load: function() {
@@ -69,7 +58,7 @@ return view.extend({
 			.catch(function() { return {}; });
 	},
 
-	// 取通知通道配置（token 已在后端掩码，界面拿不到明文）
+	// 取通知通道配置（地址含 token 一起下发，界面上原样显示，方便核对和修改）
 	fetchNotify: function() {
 		return fs.exec_direct('/usr/libexec/pon-healer-rpcd', ['notify_get'], 'json')
 			.catch(function() { return {}; });
@@ -129,10 +118,10 @@ return view.extend({
 								fs.exec('/usr/libexec/pon-healer-rpcd', ['logs_clear', kind])
 									.then(function() {
 										self.refreshLog(kind, box);
-										ui.addNotification(null, E('p', {}, _('已清空')), 'info');
+										self.alert('「' + title + '」已经清空。', 'success');
 									})
 									.catch(function(e) {
-										ui.addNotification(null, E('p', {}, _('清空失败：') + e), 'error');
+										self.alert('清空没有成功：' + e, 'error');
 									});
 							}
 						}, _('确定清空'))
@@ -209,6 +198,9 @@ return view.extend({
 				stateLine.textContent = '尚未配置通知通道';
 
 			inUrl.value = n.url || '';
+			// 记下加载时的原值：保存时拿它比对，没动过就告诉后端沿用旧值，
+			// 避免地址栏被清空一次就真把 token 弄丢。
+			inUrl.dataset.loaded = inUrl.value;
 			inTitle.value = n.title_prefix || '光猫网络守护';
 			inTmo.value = n.timeout || '10';
 			cbOn.checked = n.enabled === '1';
@@ -219,19 +211,22 @@ return view.extend({
 		var saveBtn = E('button', {
 			'class': 'cbi-button cbi-button-apply',
 			'click': ui.createHandlerFn(this, function() {
+				var cur = inUrl.value.trim();
+				var untouched = (cur === (inUrl.dataset.loaded || ''));
 				var args = [
 					'notify_set',
 					cbOn.checked ? '1' : '0',
-					inUrl.value.trim(),
+					cur,
 					inTitle.value.trim(),
 					inTmo.value.trim(),
-					'1'
+					'1',
+					untouched ? '1' : '0'
 				];
 				return fs.exec('/usr/libexec/pon-healer-rpcd', args).then(function() {
-					self.notify('通知设置已保存，下一轮巡检就生效');
+					self.alert('通知设置已保存，下一轮巡检就生效。', 'success');
 					return self.fetchNotify();
 				}).then(fill).catch(function(e) {
-					self.notify('保存失败：' + e, 'error');
+					self.alert('保存没有成功：' + e, 'error');
 				});
 			})
 		}, '保存设置');
@@ -249,8 +244,8 @@ return view.extend({
 					'border:1px solid rgba(128,128,128,.18)'
 			}, [
 				row('推送地址', inUrl,
-					'整条粘进来就行，token 本来就带在地址里。已保存的 token 显示为 ***，' +
-					'不动它就不会被改掉。'),
+					'整条粘进来就行，token 本来就带在地址里，这里原样显示，' +
+					'要改就直接改这一整条。'),
 				row('通知标题', inTitle, '显示在通知开头，后面自动带上设备名'),
 				row('请求超时（秒）', inTmo, '网络刚恢复时可能较慢，建议 10 秒'),
 				E('div', { 'style': 'display:flex;align-items:center;gap:10px;margin-bottom:14px' }, [
@@ -300,11 +295,12 @@ return view.extend({
 									.then(function(res) {
 										if (!res || res.ok !== 1)
 											throw new Error((res && res.error) || '下发失败');
-										self.notify('已下发 PON 线路重启，约 10~30 秒恢复' +
-											(res.bundle ? '；重启前现场包：' + res.bundle : ''));
+										self.alert('已经开始重启 PON 线路，外网约 10~30 秒恢复，' +
+											'PPPoE 会自动重拨，不用手动操作。' +
+											(res.bundle ? '\n\n动手前已自动存一份现场包：' + res.bundle : ''), 'success');
 									})
 									.catch(function(e) {
-										self.notify('执行失败：' + e, 'error');
+										self.alert('PON 线路没有重启成功：' + e, 'error');
 									})
 									.then(function() { ponBtn.disabled = false; });
 							}
@@ -341,11 +337,13 @@ return view.extend({
 									.then(function(res) {
 										if (!res || res.ok !== 1)
 											throw new Error((res && res.error) || '下发失败');
-										self.notify('光猫将在 3 秒后重启，约 1 分钟后回来', 'warning');
+										self.alert('光猫将在 3 秒后整机重启，约 1 分钟后才能重新上线。\n\n' +
+											'重启期间这个页面会断开，属于正常现象，' +
+											'不用反复刷新，等一分钟再访问即可。', 'warning');
 									})
 									.catch(function(e) {
 										rebootBtn.disabled = false;
-										self.notify('执行失败：' + e, 'error');
+										self.alert('重启指令没有下发成功：' + e, 'error');
 									});
 							}
 						}, _('确定重启光猫'))
@@ -579,11 +577,12 @@ return view.extend({
 								a.click();
 								document.body.removeChild(a);
 								setTimeout(function() { URL.revokeObjectURL(url); }, 10000);
-								self.notify('已开始下载 ' + b.name + '（' +
-										(prepared.size_kb || Math.round(blob.size / 1024)) + ' KB）', 'success');
+								self.alert('现场包已经开始下载：' + b.name +
+										'（' + (prepared.size_kb || Math.round(blob.size / 1024)) + ' KB）' +
+										'\n\n浏览器会把它存到默认的下载位置。', 'success');
 							})
 							.catch(function(e) {
-								self.notify('下载失败：' + e, 'error');
+								self.alert('下载没有成功：' + e, 'error');
 							})
 							.then(function() { dlBtn.disabled = false; });
 					})
@@ -608,13 +607,12 @@ return view.extend({
 										fs.exec_direct('/usr/libexec/pon-healer-rpcd',
 												['bundle_delete', b.name], 'json')
 											.then(function() {
-												ui.addNotification(null,
-													E('p', {}, '已删除'), 'info');
+												self.alert('现场包已经删除：' + b.name +
+													'\n\n删掉的包无法恢复。', 'success');
 												self.fetchBundles().then(renderList);
 											})
 											.catch(function(e) {
-												ui.addNotification(null,
-													E('p', {}, '删除失败：' + e), 'error');
+												self.alert('删除没有成功：' + e, 'error');
 											});
 									}
 								}, _('删除'))
@@ -652,12 +650,12 @@ return view.extend({
 					.then(function(res) {
 						if (!res || res.ok !== 1)
 							throw new Error((res && res.error) || '采集失败');
-						// 自动消失的轻提示：不弹需要点关闭的框
-						self.notify('已采集一份现场快照：' + res.name, 'success');
+						self.alert('已经采集好一份现场快照：' + res.name +
+							'\n\n它就在下面的列表里，需要时点「下载」取走。', 'success');
 						return self.fetchBundles().then(renderList);
 					})
 					.catch(function(e) {
-						self.notify('采集失败：' + e, 'error');
+						self.alert('采集没有成功：' + e, 'error');
 					})
 					.then(function() { grabBtn.disabled = false; });
 			})
@@ -799,15 +797,14 @@ return view.extend({
 							}).then(function() {
 								switchCb.checked = want;
 								ui.hideModal();
-								ui.addNotifications([{
-									text: want ? _('网络守护已开启') : _('网络守护已关闭'),
-									type: 'success'
-								}]);
+								self.alert(want
+									? '网络守护已经开启。以后检测到断网，会先自动重启 PON 线路；连续两次都救不回来，再自动重启整机。'
+									: '网络守护已经关闭。断网后不会再自动处理，需要时请手动重启。', 'success');
 								setTimeout(refresh, 1500);
 							}).catch(function(e) {
 								switchCb.checked = prev;
 								ui.hideModal();
-								ui.addNotification(null, E('p', {}, _('操作失败：') + e), 'error');
+								self.alert('操作没有成功：' + e, 'error');
 							});
 						}
 					}, _('确定'))
